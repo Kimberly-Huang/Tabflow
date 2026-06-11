@@ -1,0 +1,11 @@
+# Personal config — never commit your API key
+extension/config.local.js
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
+*.swp

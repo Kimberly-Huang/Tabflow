@@ -1,0 +1,52 @@
+name: Publish to Chrome Web Store
+
+# Triggers: only when you push a version tag like v2.1.0
+# Regular pushes to main do NOT trigger this — you control when to release
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. Check out your code
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 2. Bump version in manifest.json to match the git tag
+      #    e.g. tag v2.1.0 → manifest version becomes "2.1.0"
+      - name: Set version from tag
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          echo "Publishing version: $VERSION"
+          jq --arg v "$VERSION" '.version = $v' extension/manifest.json > tmp.json
+          mv tmp.json extension/manifest.json
+
+      # 3. Zip the extension folder
+      - name: Package extension
+        run: |
+          zip -r tabflow.zip extension/
+          echo "Package size: $(du -sh tabflow.zip | cut -f1)"
+
+      # 4. Upload zip as a GitHub Release asset (so users can also download manually)
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: tabflow.zip
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # 5. Submit to Chrome Web Store
+      - name: Publish to Chrome Web Store
+        uses: mnao305/chrome-extension-upload@v5.0.0
+        with:
+          file-path: tabflow.zip
+          extension-id: ${{ secrets.CHROME_EXTENSION_ID }}
+          client-id: ${{ secrets.CHROME_CLIENT_ID }}
+          client-secret: ${{ secrets.CHROME_CLIENT_SECRET }}
+          refresh-token: ${{ secrets.CHROME_REFRESH_TOKEN }}
+          publish: true  # set to false if you want to manually approve before going live
