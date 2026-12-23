@@ -258,6 +258,12 @@ async function load() {
   saved = libraryRows;
   current = win.id;
   tabs = all.filter(eligible);
+  if (
+    scope !== "all" &&
+    current !== Number(scope) &&
+    !tabs.some((p) => String(p.windowId) === scope)
+  )
+    scope = "all";
   windows = [
     current,
     ...new Set(tabs.map((t) => t.windowId).filter((id) => id !== current)),
@@ -1744,8 +1750,13 @@ async function permit(url) {
   )
     throw Error("permission");
 }
-function organizer(single = null) {
+async function organizer(single = null) {
   if (activeJob) return;
+  await load();
+  if (single) {
+    single = reconcile(records, tabs).groups.find((g) => g.id === single.id);
+    if (!single) throw Error("changed");
+  }
   const base = records,
     config = { ...prefs, lang: lang() };
   const force = check(t("Rebuild unlocked missions", "重新整理未锁定任务"));
@@ -1758,11 +1769,7 @@ function organizer(single = null) {
     const allowed = pending.filter((p) => !excluded(p, config.exclude));
     const selectedTabs = new Set(allowed);
     const text = el("div", "scroll");
-    function data() {
-      const list = [...selectedTabs];
-      const info = payload(list);
-      return { list, info };
-    }
+
     const opts = allowed.map((p) => {
       const item = payload([p])[0];
       const [line, box] = check(item.site + " · " + item.title, true);
@@ -1778,8 +1785,20 @@ function organizer(single = null) {
       "ai",
       async () => {
         const url = endpoint(config.base);
-        const { list } = data();
+        const list = [...selectedTabs];
         await permit(url);
+        const before = await chrome.tabs.query({});
+        const livePrefs = (await local.get("prefs")).prefs || {};
+        if (
+          JSON.stringify({ ...livePrefs, lang: lang() }) !==
+            JSON.stringify(config) ||
+          !list.every((p) =>
+            before.some(
+              (l) => same(l, p) && l.title === p.title && !l.pendingUrl,
+            ),
+          )
+        )
+          throw Error("changed");
         const { credential } = await session.get("credential");
         const key = credential?.url === url ? credential.key : "";
         if (!list.length || activeJob) return;

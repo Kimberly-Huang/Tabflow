@@ -70,9 +70,13 @@ try {
         t.url.startsWith("https://sample.test/"),
       ).length === 3,
   );
+  await d.waitForFunction(
+    () => document.querySelectorAll("#content .row").length === 3,
+  );
   await click("Organize");
   await click("Use local groups");
   await d.getByRole("heading", { name: "Missions", exact: true }).waitFor();
+  assert.equal(await d.locator("#content .card").count(), 1);
   await click("Save set");
   await d.locator("dialog .primary").click();
   await d.getByRole("heading", { name: "Workspaces", exact: true }).waitFor();
