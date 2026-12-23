@@ -1,132 +1,65 @@
-# TabFlow
+# TabFlow 3.0
 
-**Turn tab chaos into clarity.**
+[![Check extension](https://github.com/Kimberly-Huang/Tabflow/actions/workflows/check.yml/badge.svg)](https://github.com/Kimberly-Huang/Tabflow/actions/workflows/check.yml) · [简体中文](README.zh-CN.md) · [Privacy](PRIVACY.md) · [Changes](CHANGELOG.md)
 
-TabFlow replaces your Chrome new tab page with a clean dashboard showing everything you have open — grouped by domain. One click and AI organizes your tabs into named **missions**, writes a witty comment about your browsing habits, and lets you close entire missions with a satisfying swoosh + confetti.
+Find the right page, put related tabs together and pick up where you stopped. TabFlow replaces Chrome's new tab page. It runs inside your browser and works without an account, API key, build step or TabFlow server.
 
-Built for people who open too many tabs and never close them.
+### Install or upgrade
 
----
+1. [Download the repository](https://github.com/Kimberly-Huang/Tabflow/archive/refs/heads/main.zip) and extract it to a permanent location.
+2. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the **extension** folder. For a standalone TabFlow ZIP, select the extracted folder containing `manifest.json` directly.
+3. Open a new tab. Settings lets you switch between English and Simplified Chinese and select light, dark or system appearance.
 
-## Features
+Use desktop Chrome 120 or newer. The dashboard manages regular HTTP and HTTPS tabs. Browser pages, private windows, local files and URLs with embedded credentials are excluded.
 
-- **See all your open tabs at a glance** — grouped by domain on a clean grid
-- **"Organize with AI"** — one click, tabs become named missions like *"Debugging the auth flow"*
-- **Rename missions** — click the pencil icon on any AI mission to rename it inline
-- **Re-group missions** — ask AI to split any mission that feels too broad
-- **Witty AI commentary** — a personal one-liner about your tab habits after each organize
-- **Result caching** — same tabs as last time? Instant load, zero tokens used
-- **Multi-window view** — see when a domain is spread across windows, with a breakdown view
-- **Close tabs with style** — swoosh sound + confetti burst
-- **Duplicate detection** — flags same page open twice, one-click cleanup
-- **Save for later** — bookmark any tab before closing; syncs across devices
-- **Custom grouping rules** — teach the AI your preferences in plain English
-- **Always works without AI** — domain grouping is instant and free, AI is opt-in
+**Upgrading an unpacked 2.0 installation** — Keep your existing extension ID. Back up the folder, update the files in the original directory and click **Reload** there. For a clone, pull main first. Loading from a different path can create a separate installation with separate storage. Avoid removing the old extension before checking your data.
 
----
+The first launch imports eligible saved and archived links and custom prompt preferences from the old sync keys. Check the reading list, export a backup, and upgrade other devices before choosing **Settings → Data & privacy → Remove old 2.0 sync data**. This last step removes legacy settings and the old synced API key across devices. If you used a synced credential, consider rotating it. Choose your provider again. Version 3 keeps keys in session storage.
 
-## Install (2 minutes, no terminal needed)
+### A short tour
 
-**1. Clone this repo**
+| Goal | How |
+| --- | --- |
+| Find a page | Press `/` when the dashboard has focus. Search titles, URLs, missions and workspace notes. Use arrows, Enter and Escape. Chrome may reserve shortcuts while its address bar has focus. |
+| Review duplicates | Select a window or use all windows. Review exact URL matches and choose which copy to keep. TabFlow skips pinned, audible and navigating tabs. |
+| Put work aside | The bookmark button saves without closing. The row menu also offers **Save and close**. Mark a page read to archive it, then mark it unread to bring it back. |
+| Close a set | Review the selected instances, confirm, then use **Reopen** on the latest notification if needed. Reopening URLs cannot recover unsaved input or session history. |
+| Organize by task | Choose **Organize → Use local groups**. Choose pages with **Select → Move**, drag rows between missions, or use a mission's menu to split, merge, rename or lock it. |
+| Resume tomorrow | Choose **Save set** on a card or selection, add a note and save a workspace. Resume opens each missing URL once. The first group uses the current window and additional groups can create windows. |
+| See a task in Chrome | Open a card menu and choose **Create Chrome group**. Only ungrouped, eligible tabs in the current window move. Use the notification to ungroup them. |
 
-```bash
-git clone https://github.com/Kimberly-Huang/tabflow.git
+Missions track current work. Existing assignments are reused, and manual names and destinations lock by default. Rebuilding unlocked missions lets new rules take precedence over automatic assignments. Save a workspace before closing all pages in a task to keep a durable copy.
+
+### Local rules
+
+Add one rule per line in **Settings**. First match wins for eligible unassigned tabs. Page paths are matched by prefix. Local rules stay on the device.
+
+```text
+github.com/Kimberly-Huang/Tabflow => TabFlow
+title:research brief => Research
+docs.google.com => Writing
 ```
 
-**2. Load the Chrome extension**
+### Optional AI
 
-1. Go to `chrome://extensions`
-2. Enable **Developer mode** (top-right toggle)
-3. Click **Load unpacked**
-4. Select the `extension/` folder
+Choose an OpenAI-compatible chat endpoint, enter a model available to your account and test with a synthetic sample. Presets for OpenAI, DeepSeek, Gemini, OpenRouter and Ollama are editable starting points. Availability, pricing and supported model IDs vary by provider. Custom endpoints can include the full `/chat/completions` path. Use HTTPS remotely. HTTP is supported for localhost and 127.0.0.1, including Ollama at `http://localhost:11434/v1` with a locally installed model. Local servers may require origin configuration.
 
-**3. Open a new tab — you're done.**
+Review the destination, titles and sites in **Organize** before sending. Uncheck any page or configure domain exclusions. The extension asks Chrome for the configured host when testing or sending. It sends at most 40 pages per request. Each batch receives temporary IDs. Unknown and duplicate IDs are ignored, and omissions remain unassigned. Malformed replies do not replace your missions. A service may charge for a request even when canceled.
 
-TabFlow is a pure Chrome extension. No server, no Node.js, no npm install.
+### Development
 
-**4. (Optional) Set up AI**
+The extension uses native ES modules. Node 22.13+ and npm are only needed for development. ZIP packaging uses the system zip and unzip utilities.
 
-Click the ⚙ icon in the top-right corner of the new tab page and enter your LLM API key. Then click **Organize with AI**.
+```sh
+npm ci --ignore-scripts
+npm test
+npm run package
+npx playwright install chromium
+npm run test:browser
+```
 
----
+The browser test unpacks the ZIP in a fresh profile and uses synthetic sites. Set TEST_CHROME to an installed Chrome for Testing executable to use that instead. The output is `dist/TabFlow-3.0.0.zip`.
 
-## AI Setup
+Pushes and pull requests run unit, DOM and packaged-browser checks. A matching version tag prepares an artifact and draft GitHub release. Submitting to the Chrome Web Store requires a separate manual run of **Prepare release** on the tag with the store option enabled and store secrets configured.
 
-TabFlow works with any OpenAI-compatible API:
-
-| Provider | Base URL | Recommended model |
-|---|---|---|
-| OpenAI | `https://api.openai.com` | `gpt-4o-mini` |
-| DeepSeek | `https://api.deepseek.com` | `deepseek-chat` |
-| Anthropic (OpenRouter) | `https://openrouter.ai/api` | `anthropic/claude-haiku` |
-| Gemini | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.0-flash` |
-| Ollama (local, 100% offline) | `http://localhost:11434` | `llama3.2` |
-| Any OpenAI-compatible API | your endpoint | your model |
-
-Your API key is stored in `chrome.storage.sync` — it automatically syncs across all devices signed into your Chrome profile.
-
----
-
-## Privacy
-
-**What TabFlow sends to the AI (only when you click "Organize with AI"):**
-- Tab titles
-- Tab URLs
-
-**What TabFlow never sends:**
-- Tab content or page text
-- Browsing history
-- Saved tabs or bookmarks
-
-TabFlow has no backend server. Your data goes directly from your browser to your configured LLM provider — no middleman.
-
-> **Want 100% local?** Configure Ollama (`http://localhost:11434`) as your provider. Nothing leaves your machine.
-
----
-
-## Cross-device sync
-
-TabFlow uses `chrome.storage.sync` for:
-- **Saved for later** tabs
-- **API key** and provider settings
-- **Custom grouping rules**
-
-Everything follows you across devices as long as you're signed into Chrome with the same Google account.
-
----
-
-## Custom Grouping Rules
-
-Add plain-English instructions in the AI settings panel:
-
-> "Treat all social media as one mission called 'Doom Scrolling'. Group GitHub tabs by repository."
-
-More examples:
-- `"I'm a student. Group tabs by course/subject."`
-- `"Always group Google Docs by project name, not by domain."`
-- `"Each YouTube video should be its own mission."`
-
----
-
-## Tech stack
-
-| What | How |
-|---|---|
-| Extension | Chrome Manifest V3 |
-| AI calls | `fetch()` to any OpenAI-compatible API |
-| Cross-device sync | `chrome.storage.sync` |
-| Local cache | `chrome.storage.local` |
-| Sound | Web Audio API (synthesized, no files) |
-| Animations | CSS transitions + JS confetti particles |
-
-No server. No Node.js. No database.
-
----
-
-## License
-
-MIT
-
----
-
-Built by [Kimberly Huang](https://github.com/Kimberly-Huang)
+[MIT](LICENSE) · [Kimberly Huang](https://github.com/Kimberly-Huang)
