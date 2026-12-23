@@ -9,3 +9,8 @@ Thumbs.db
 .vscode/
 .idea/
 *.swp
+
+node_modules/
+dist/
+playwright-report/
+test-results/
