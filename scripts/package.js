@@ -5,12 +5,16 @@ const manifest = JSON.parse(fs.readFileSync("extension/manifest.json"));
 const version = process.env.RELEASE_VERSION || manifest.version;
 assert.match(version, /^\d+\.\d+\.\d+$/);
 assert.equal(manifest.version, version);
+assert.equal(JSON.parse(fs.readFileSync("package.json")).version, version);
 const files = [
   "manifest.json",
   "index.html",
   "style.css",
   "app.js",
   "ui.js",
+  "workspaces.js",
+  "settings.js",
+  "organizer.js",
   "missions.js",
   "store.js",
   "tabs.js",
@@ -20,6 +24,11 @@ const files = [
   "icons/icon48.png",
   "icons/icon128.png",
 ];
+for (const name of files.filter((f) => f.endsWith(".js"))) {
+  const code = fs.readFileSync("extension/" + name, "utf8");
+  for (const [, dep] of code.matchAll(/from ["']\.\/([^"']+)["']/g))
+    assert.ok(files.includes(dep), "Missing import " + dep);
+}
 const dir = "dist";
 fs.mkdirSync(dir, { recursive: true });
 const zip = dir + "/TabFlow-" + version + ".zip";

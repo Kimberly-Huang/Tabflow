@@ -1,6 +1,7 @@
 // Live actions always address an instance. URLs are only used to validate a
 // snapshot or reconcile a persisted workspace after a browser restart.
 export function web(url) {
+  if (typeof url !== "string") return false;
   try {
     const u = new URL(url);
     return (
@@ -85,7 +86,9 @@ export function missing(pages, tabs) {
 }
 export async function restore(pages, current, api = chrome, undo = false) {
   const tabs = await api.tabs.query({});
-  const pending = undo ? pages.filter((p) => web(p.url)) : missing(pages, tabs);
+  const pending = undo
+    ? pages.filter((p) => web(p.url)).sort((a, b) => a.index - b.index)
+    : missing(pages, tabs);
   const windows = new Set(
     tabs.filter((t) => !t.incognito).map((t) => t.windowId),
   );

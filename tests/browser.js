@@ -1,6 +1,6 @@
 import { chromium } from "playwright";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { readFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
@@ -15,7 +15,12 @@ process.on("uncaughtException", (err) => {
   process.exitCode = 1;
 });
 const dir = mkdtempSync(join(tmpdir(), "tabflow-release-"));
-execFileSync("unzip", ["-q", "dist/TabFlow-3.0.0.zip", "-d", dir]);
+execFileSync("unzip", [
+  "-q",
+  `dist/TabFlow-${JSON.parse(readFileSync("package.json")).version}.zip`,
+  "-d",
+  dir,
+]);
 const c = await chromium.launchPersistentContext("", {
   channel: "chromium",
   executablePath: process.env.TEST_CHROME,

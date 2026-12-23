@@ -20,8 +20,10 @@ export function endpoint(raw) {
     (u.protocol !== "https:" &&
       !(
         u.protocol === "http:" &&
-        ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)
+        ["localhost", "127.0.0.1"].includes(u.hostname)
       )) ||
+    !u.hostname ||
+    u.hostname.includes("*") ||
     u.username ||
     u.password ||
     u.search ||
@@ -169,4 +171,14 @@ export async function organize(
     }
   }
   return { groups, repaired };
+}
+
+export async function permit(url) {
+  const { protocol, hostname } = new URL(url);
+  if (
+    !(await chrome.permissions.request({
+      origins: [protocol + "//" + hostname + "/*"],
+    }))
+  )
+    throw Error("permission");
 }

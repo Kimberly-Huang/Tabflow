@@ -7,7 +7,6 @@ import {
   closeExact,
   focus,
   copies,
-  missing,
   restore,
   applyGroup,
   snapshot,
@@ -15,7 +14,6 @@ import {
   web,
 } from "./tabs.js";
 import {
-  uid,
   migrate,
   serial,
   library,
@@ -23,27 +21,13 @@ import {
   savePage,
   erase,
   syncLibrary,
-  readBackup,
 } from "./store.js";
-import {
-  reconcile,
-  mission,
-  combine,
-  move,
-  plan,
-  parseRules,
-  ruleFor,
-} from "./missions.js";
-import {
-  presets,
-  endpoint,
-  excluded,
-  payload,
-  request,
-  organize,
-} from "./ai.js";
+import { reconcile, move } from "./missions.js";
+import { showSettings } from "./settings.js";
+import { showOrganizer } from "./organizer.js";
+import { workspaceUI } from "./workspaces.js";
 
-const { local, session, sync } = chrome.storage;
+const { local } = chrome.storage;
 let prefs = {},
   tabs = [],
   records = [],
@@ -435,6 +419,33 @@ function render() {
     return;
   }
   if (view === "tabs") {
+    if (prefs.legacy)
+      notice.append(
+        el(
+          "div",
+          "banner warn flex",
+          icon("lock"),
+          el(
+            "strong",
+            "",
+            t(
+              "Check your migrated 2.0 data. Old keys may still be in Chrome Sync.",
+              "请核对 2.0 迁移结果，旧密钥可能仍留在 Chrome 同步中。",
+            ),
+          ),
+          btn(
+            t("Data & privacy", "数据与隐私"),
+            null,
+            async () => {
+              await settings();
+              const details = dialog.querySelector("details");
+              details.open = true;
+              details.scrollIntoView();
+            },
+            "outline",
+          ),
+        ),
+      );
     if (extraBoards.length)
       notice.append(
         el(
@@ -770,7 +781,7 @@ function card(name, list, g) {
   const real = g && g.id !== "free";
   const key = g?.id || name;
   const box = el("section", "card");
-  const label = el("h3", "", name);
+  const label = el("h3", "", g ? name : name.replace(/^www\./, ""));
   const n = new Set(list.map((t) => t.windowId)).size;
   const desc =
     count(list.length, "tab", "个标签") +
@@ -852,11 +863,15 @@ function tabRow(p, details) {
   const row = el("div", "row");
   if (picking && !query) {
     const choice = input("", "checkbox");
+    choice.dataset.instance = String(p.id);
     choice.checked = selected.has(p.id);
     choice.setAttribute("aria-label", t("Select ", "选择 ") + title(p));
     choice.onchange = () => {
       choice.checked ? selected.set(p.id, p) : selected.delete(p.id);
       render();
+      document
+        .querySelector('[data-instance="' + p.id + '"]')
+        ?.focus({ preventScroll: true });
     };
     row.append(choice);
   } else if (details === true) row.append(tile(host(p)));
@@ -1221,6 +1236,8 @@ function review(rows, dedupe = false) {
       "Close " + picks.size + " selected",
       "关闭选中的 " + picks.size + " 项",
     );
+    submit.setAttribute("aria-label", submit.lastChild.textContent);
+    submit.title = submit.lastChild.textContent;
   }
   for (const list of groups) {
     if (dedupe) body.append(el("p", "muted", list[0].url));
@@ -1297,699 +1314,75 @@ async function removePages(rows) {
   );
   await load();
 }
-function saveSpace(rows, name = "") {
-  if (!rows.length) {
-    toast(t("Open a page first", "请先打开网页"));
-    return;
-  }
-  const base = spaces;
-  const label = input(name || new Date().toLocaleDateString()),
-    note = input("", "textarea");
-  label.maxLength = 80;
-  note.maxLength = 1000;
-  const [line, close] = check(
-    t("Review tabs for closing after saving", "保存后核对要关闭的标签"),
-  );
-  modal(
-    t("Save workspace", "保存工作集"),
-    el(
-      "p",
-      "muted",
-      count(rows.length, "tab", "个标签") +
-        " · " +
-        t("Stored on this device", "只保存在本机"),
-    ),
-    field(t("Name", "名称"), label),
-    field(t("Notes", "备注"), note),
-    line,
-    actions(
-      btn(
-        t("Save workspace", "保存工作集"),
-        "spaces",
-        async () => {
-          if (!label.value.trim()) return label.focus();
-          const space = {
-            id: uid(),
-            name: label.value.trim(),
-            note: note.value,
-            pages: rows.map(snapshot),
-            createdAt: Date.now(),
-          };
-          await update("spaces", base, [space, ...base]);
-          if (close.checked) review(rows);
-          else {
-            dialog.close();
-            navigate("spaces");
-          }
-        },
-        "primary",
-      ),
-    ),
-  );
+function workspaces() {
+  return workspaceUI({
+    t,
+    tabs,
+    current,
+    spaces,
+    title,
+    count,
+    ask,
+    update,
+    btn,
+    ib,
+    dialog,
+    modal,
+    actions,
+    openLink,
+    confirmBox,
+    toast,
+    review,
+    navigate,
+  });
+}
+function saveSpace(rows, name) {
+  return workspaces().saveSpace(rows, name);
 }
 function spaceCard(s) {
-  const base = spaces;
-  const header = el(
-    "div",
-    "group-head",
-    el("span", "tile", icon("spaces")),
-    el(
-      "div",
-      "",
-      el("h3", "", s.name),
-      el(
-        "small",
-        "",
-        count(s.pages.length, "tab", "个标签") +
-          " · " +
-          new Date(s.createdAt).toLocaleDateString(),
-      ),
-    ),
-    ib(
-      t("Workspace actions", "工作集操作"),
-      "more",
-      () =>
-        modal(
-          s.name,
-          el(
-            "div",
-            "menu",
-            btn(t("Rename", "重命名"), "edit", () =>
-              ask(t("Rename", "重命名"), s.name, (name) =>
-                update(
-                  "spaces",
-                  base,
-                  base.map((x) => (x.id === s.id ? { ...x, name } : x)),
-                ),
-              ),
-            ),
-            btn(
-              t("Delete workspace", "删除工作集"),
-              "trash",
-              () =>
-                confirmBox(t("Delete workspace?", "删除工作集？"), s.name, () =>
-                  update(
-                    "spaces",
-                    base,
-                    base.filter((x) => x.id !== s.id),
-                  ),
-                ),
-              "danger",
-            ),
-          ),
-        ),
-      "push",
-    ),
-  );
-  const left = missing(s.pages, tabs);
-  return el(
-    "section",
-    "card",
-    header,
-    s.note ? el("p", "note muted", s.note) : null,
-    ...s.pages.slice(0, 3).map((p) =>
-      el(
-        "div",
-        "row",
-        tile(host(p)),
-        btn(title(p), null, () => openLink(p.url), "jump"),
-      ),
-    ),
-    el(
-      "div",
-      "foot",
-      btn(t("All pages", "全部页面"), "list", () =>
-        modal(
-          s.name,
-          el(
-            "div",
-            "menu scroll",
-            ...s.pages.map((p) =>
-              btn(title(p), "arrow", () => openLink(p.url)),
-            ),
-          ),
-        ),
-      ),
-      btn(
-        left.length
-          ? t("Resume · " + left.length, "恢复 · " + left.length)
-          : t("All open", "已全部打开"),
-        "arrow",
-        () =>
-          left.length
-            ? confirmBox(
-                s.name,
-                t(
-                  "Reopen " +
-                    left.length +
-                    " missing URLs. Additional windows will be created for separate groups.",
-                  "仅补开 " +
-                    left.length +
-                    " 个缺失网址，按原窗口分配到当前窗口和新窗口。",
-                ),
-                async () => {
-                  const result = await restore(s.pages, current);
-                  toast(
-                    t("Opened ", "已打开 ") +
-                      result.opened +
-                      (result.failed.length
-                        ? t(" · Some failed", " · 部分失败")
-                        : ""),
-                  );
-                },
-                t("Resume", "恢复"),
-              )
-            : openLink(s.pages[0].url),
-        "subtle",
-      ),
-    ),
-  );
+  return workspaces().spaceCard(s);
 }
-async function settings() {
-  const { credential } = await session.get("credential");
-  const language = select(
-    "Language",
-    [
-      ["en", "English"],
-      ["zh", "简体中文"],
-    ],
-    lang(),
-  );
-  const appearance = select(
-    "Theme",
-    [
-      ["system", t("System", "跟随系统")],
-      ["light", t("Light", "浅色")],
-      ["dark", t("Dark", "深色")],
-    ],
-    prefs.theme || "system",
-  );
-  const [line, enable] = check(
-    t("Sync my reading list via Chrome", "通过 Chrome 同步稍后阅读"),
-    !!prefs.sync,
-  );
-  const rules = input(
-    prefs.localRules || "",
-    "textarea",
-    "github.com/team => Project\ntitle:research => Research",
-  );
-  const matchCount = el("small");
-  rules.oninput = () => {
-    try {
-      const r = parseRules(rules.value);
-      matchCount.textContent = count(
-        tabs.filter((p) => ruleFor(p, r)).length,
-        "match",
-        "个标签匹配",
-      );
-    } catch {
-      matchCount.textContent = t("Check rule syntax", "规则格式有误");
-    }
-  };
-  rules.oninput();
-  const base = input(prefs.base || "", "url", "https://api.openai.com/v1");
-  const model = input(prefs.model || "", "text", t("Model ID", "模型 ID"));
-  const provider = select(
-    t("Provider", "服务商"),
-    [
-      ["", t("Custom / disabled", "自定义或不启用")],
-      ...Object.keys(presets).map((k) => [k, k]),
-    ],
-    prefs.provider || "",
-    (v) => {
-      const [url, m] = presets[v] || ["", ""];
-      base.value = url;
-      model.value = m;
-      resetKey();
-    },
-  );
-  const secret = input(
-    "",
-    "password",
-    credential
-      ? t("Saved for this session", "本次会话已保存")
-      : t("Optional for local models", "本地模型可留空"),
-  );
-  let keep = true;
-  function resetKey() {
-    keep = false;
-    secret.value = "";
-    secret.placeholder = t("Enter a new key if needed", "需要时请输入新密钥");
-  }
-  base.oninput = resetKey;
-  const rulesAI = input(prefs.rules || "", "textarea"),
-    exclude = input(
-      prefs.exclude || "",
-      "textarea",
-      "example.com, company.org",
-    );
-  rulesAI.maxLength = 1000;
-  const save = btn(
-    t("Save settings", "保存设置"),
-    "check",
-    async () => {
-      parseRules(rules.value);
-      const raw = base.value.trim(),
-        url = raw ? endpoint(raw) : "";
-      if (raw && !model.value.trim()) return model.focus();
-      const key =
-        secret.value.trim() ||
-        (keep && credential?.url === url ? credential.key : "");
-      if (key && url) await session.set({ credential: { url, key } });
-      else await session.remove("credential");
-      const next = {
-        ...prefs,
-        lang: language.value,
-        theme: appearance.value,
-        sync: enable.checked,
-        localRules: rules.value,
-        provider: provider.value,
-        base: raw,
-        model: model.value.trim(),
-        exclude: exclude.value,
-        rules: rulesAI.value,
-      };
-      if (activeJob) activeJob.abort();
-      await local.set({ prefs: next });
-      dialog.close();
-      await load();
-      const failed = enable.checked ? await syncLibrary() : 0;
-      toast(
-        failed
-          ? t(
-              "Some pages are local only. Retry sync in Settings.",
-              "部分条目仅存本机，请在设置中重试同步。",
-            )
-          : t("Settings saved", "设置已保存"),
-      );
-    },
-    "primary",
-  );
-  const details = el(
-    "details",
-    "",
-    el("summary", "", t("Data & privacy", "数据与隐私")),
-    el(
-      "p",
-      "muted",
-      t(
-        "Exports contain your saved URLs. Keys are excluded. Turning sync off stops new uploads but does not erase existing synced copies.",
-        "导出文件包含保存的网址，不含密钥。关闭同步只停止新的上传，不删除已有同步副本。",
-      ),
-    ),
-    el(
-      "div",
-      "menu",
-      btn(t("Export local backup", "导出本地备份"), "archive", backup),
-      btn(
-        t("Import reading list and workspaces", "导入稍后阅读和工作集"),
-        "plus",
-        importData,
-      ),
-      btn(
-        t("Retry reading-list sync", "重试同步稍后阅读"),
-        "undo",
-        async () => {
-          if (!prefs.sync) throw Error("permission");
-          const failed = await syncLibrary();
-          $("issue").textContent =
-            t("Unsynced pages: ", "未同步条目数 ") + failed;
-        },
-      ),
-      btn(t("Clear session key", "清除会话密钥"), "lock", async () => {
-        await session.remove("credential");
-        resetKey();
-        $("issue").textContent = t("Key removed", "密钥已清除");
-      }),
-      btn(
-        t("Revoke optional site access", "撤销已授权网站权限"),
-        "lock",
-        async () => {
-          const { origins } = await chrome.permissions.getAll();
-          if (origins.length) await chrome.permissions.remove({ origins });
-          $("issue").textContent = t("Site access removed", "已撤销网站权限");
-        },
-      ),
-      btn(
-        t("Clear local mission assignments", "清除本地任务分组"),
-        "trash",
-        () =>
-          confirmBox(
-            t("Clear missions?", "清除任务？"),
-            t(
-              "This includes manual edits. Saved workspaces are kept.",
-              "会清除手动分组，保留已保存的工作集。",
-            ),
-            () => local.remove("records"),
-          ),
-        "danger",
-      ),
-      btn(
-        t("Remove old 2.0 sync data", "删除 2.0 旧同步数据"),
-        "trash",
-        clearLegacy,
-        "danger",
-      ),
-    ),
-  );
-  modal(
-    t("Settings", "设置"),
-    field("Language / 语言", language),
-    field(t("Appearance", "外观"), appearance),
-    line,
-    el(
-      "small",
-      "",
-      t(
-        "Includes saved titles, full URLs and reading status. Local by default.",
-        "包含收藏标题、完整网址和阅读状态，默认仅保存在本机。",
-      ),
-    ),
-    prefs.legacy
-      ? el(
-          "div",
-          "banner warn",
-          t(
-            "2.0 sync data may include a key. After upgrading other devices, remove it in Data & privacy.",
-            "旧同步数据可能含密钥。其他设备升级后请在「数据与隐私」中删除。",
-          ),
-        )
-      : null,
-    el("hr"),
-    el("h3", "", t("Local grouping rules", "本地分组规则")),
-    field(
-      t(
-        "Domain, path prefix or title → mission",
-        "域名、路径前缀或标题 → 任务",
-      ),
-      rules,
-      t(
-        "One pattern => name per line. First match wins.",
-        "每行 匹配条件 => 任务名，首条匹配优先。",
-      ),
-    ),
-    matchCount,
-    el("hr"),
-    el("h3", "", t("Optional AI", "可选 AI")),
-    field(t("Provider", "服务商"), provider),
-    field(t("API base or chat endpoint", "API 根地址或完整接口"), base),
-    field(t("Model", "模型"), model),
-    field(
-      "API Key",
-      secret,
-      t(
-        "Session only. Changing the endpoint clears the key on save.",
-        "仅限本次浏览器会话，修改地址保存后会清除旧密钥。",
-      ),
-    ),
-    field(t("Never send these domains", "排除这些域名"), exclude),
-    field(
-      t("Preferences sent with AI requests", "随 AI 请求发送的偏好"),
-      rulesAI,
-    ),
-    btn(
-      t("Test with a sample", "用示例测试连接"),
-      "ai",
-      async () => {
-        const url = endpoint(base.value.trim());
-        const key =
-          secret.value.trim() ||
-          (keep && credential?.url === url ? credential.key : "");
-        await permit(url);
-        await request(
-          { base: url, model: model.value.trim(), lang: language.value },
-          key,
-          [{ id: 0, site: "example.org", title: "Example" }],
-          new AbortController().signal,
-        );
-        $("issue").textContent = t("Connection successful", "连接成功");
-      },
-      "outline",
-    ),
-    el("hr"),
-    details,
-    actions(save),
-  );
-}
-function clearLegacy() {
-  confirmBox(
-    t("Remove 2.0 sync data?", "删除 2.0 同步数据？"),
-    t(
-      "Deletes the old key, settings, rules and saved list from Chrome Sync on all devices. Upgrade each device and export a backup first.",
-      "将从所有同步设备删除旧密钥、设置、规则和收藏列表。请先升级其他设备并备份。",
-    ),
-    async () => {
-      await sync.remove(["aiConfig", "customRules", "deferred"]);
-      await local.set({ prefs: { ...prefs, legacy: false } });
-    },
-  );
-}
-function backup() {
-  const blob = new Blob(
-    [JSON.stringify({ schema: 3, spaces, saved }, null, 2)],
-    { type: "application/json" },
-  );
-  const a = el("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = "tabflow-backup.json";
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-}
-function importData() {
-  const picker = input("", "file");
-  picker.accept = ".json";
-  modal(
-    t("Import backup", "导入备份"),
-    field(t("TabFlow JSON file", "TabFlow JSON 文件"), picker),
-    el(
-      "p",
-      "muted",
-      t(
-        "Adds missing records only. Imported links remain local unless sync is enabled.",
-        "仅补充缺少的记录。已开启同步时收藏链接也会同步。",
-      ),
-    ),
-    actions(
-      btn(
-        t("Import", "导入"),
-        "plus",
-        async () => {
-          const f = picker.files[0];
-          if (!f || f.size > 5000000) throw Error("invalid");
-          const data = readBackup(JSON.parse(await f.text()));
-          await update("spaces", spaces, [
-            ...spaces,
-            ...data.spaces.filter((s) => !spaces.some((x) => x.id === s.id)),
-          ]);
-          for (const row of data.saved)
-            if (!saved.some((r) => r.id === row.id))
-              await writeItem(row, prefs.sync);
-          dialog.close();
-          await load();
-        },
-        "primary",
-      ),
-    ),
-  );
-}
-async function permit(url) {
-  const { protocol, hostname } = new URL(url);
-  if (
-    !(await chrome.permissions.request({
-      origins: [protocol + "//" + hostname + "/*"],
-    }))
-  )
-    throw Error("permission");
+function settings() {
+  return showSettings({
+    prefs,
+    tabs,
+    spaces,
+    saved,
+    lang,
+    t,
+    count,
+    btn,
+    modal,
+    actions,
+    toast,
+    dialog,
+    confirmBox,
+    load,
+    update,
+    cancelJob: () => activeJob?.abort(),
+  });
 }
 async function organizer(single = null) {
   if (activeJob) return;
   await load();
-  if (single) {
-    single = reconcile(records, tabs).groups.find((g) => g.id === single.id);
-    if (!single) throw Error("changed");
-  }
-  const base = records,
-    config = { ...prefs, lang: lang() };
-  const force = check(t("Rebuild unlocked missions", "重新整理未锁定任务"));
-  const preview = el("div"),
-    menu = el("div", "actions");
-  const compute = () => {
-    const { fixed, pending } = single
-      ? { fixed: base.filter((g) => g.id !== single.id), pending: single.tabs }
-      : plan(base, tabs, parseRules(config.localRules), force[1].checked);
-    const allowed = pending.filter((p) => !excluded(p, config.exclude));
-    const selectedTabs = new Set(allowed);
-    const text = el("div", "scroll");
-
-    const opts = allowed.map((p) => {
-      const item = payload([p])[0];
-      const [line, box] = check(item.site + " · " + item.title, true);
-      box.onchange = () => {
-        box.checked ? selectedTabs.add(p) : selectedTabs.delete(p);
-        go.disabled = !selectedTabs.size;
-      };
-      return line;
-    });
-    text.append(...opts);
-    const go = btn(
-      t("Send & organize", "发送并整理"),
-      "ai",
-      async () => {
-        const url = endpoint(config.base);
-        const list = [...selectedTabs];
-        await permit(url);
-        const before = await chrome.tabs.query({});
-        const livePrefs = (await local.get("prefs")).prefs || {};
-        if (
-          JSON.stringify({ ...livePrefs, lang: lang() }) !==
-            JSON.stringify(config) ||
-          !list.every((p) =>
-            before.some(
-              (l) => same(l, p) && l.title === p.title && !l.pendingUrl,
-            ),
-          )
-        )
-          throw Error("changed");
-        const { credential } = await session.get("credential");
-        const key = credential?.url === url ? credential.key : "";
-        if (!list.length || activeJob) return;
-        const controller = new AbortController();
-        activeJob = controller;
-        dialog.close();
-        render();
-        try {
-          const result = await organize(
-            list,
-            config,
-            key,
-            controller.signal,
-            !!single,
-          );
-          const live = await chrome.tabs.query({});
-          if (
-            controller.signal.aborted ||
-            !list.every((s) =>
-              same(
-                live.find((t) => t.id === s.id),
-                s,
-              ),
-            ) ||
-            JSON.stringify({ ...prefs, lang: lang() }) !==
-              JSON.stringify(config)
-          )
-            throw Error("changed");
-          const suggestions = result.groups.map((g) => mission(g.name, g.tabs));
-          await edit(
-            single ? [...fixed, ...suggestions] : combine(fixed, suggestions),
-            base,
-          );
-          if (result.repaired)
-            toast(
-              t(
-                "Invalid entries ignored. Review unassigned tabs.",
-                "已略过异常条目，请检查待整理标签。",
-              ),
-            );
-        } finally {
-          activeJob = null;
-          render();
-        }
-      },
-      "primary",
-    );
-    go.disabled = !allowed.length;
-    preview.replaceChildren(
-      el(
-        "p",
-        "",
-        t(
-          fixed.length +
-            " existing or rule-based groups · " +
-            pending.length +
-            " remaining",
-          fixed.length + " 个保留或规则分组 · " + pending.length + " 个待整理",
-        ),
-      ),
-    );
-    if (config.base && allowed.length)
-      preview.append(
-        el(
-          "p",
-          "muted",
-          t(
-            "Only checked titles, domains, temporary numbers and AI preferences go to ",
-            "仅将勾选的标题、域名、临时编号及偏好发送到 ",
-          ) +
-            endpoint(config.base) +
-            " · " +
-            config.model,
-        ),
-        el(
-          "p",
-          "muted",
-          t(
-            "Titles can contain sensitive details. Provider retention policies apply.",
-            "标题可能含敏感信息，留存规则由服务商决定。",
-          ),
-        ),
-        config.rules ? el("p", "muted", config.rules.slice(0, 1000)) : "",
-        text,
-      );
-    else
-      preview.append(
-        el(
-          "p",
-          "muted",
-          !config.base
-            ? t(
-                "AI is optional. Configure a provider or organize locally.",
-                "AI 为可选项，可配置服务商或在本地整理。",
-              )
-            : t(
-                "No eligible pages to send. Existing assignments are reused.",
-                "没有可发送的页面，将沿用已有分组。",
-              ),
-        ),
-      );
-    if (pending.length > allowed.length)
-      preview.append(
-        el(
-          "small",
-          "",
-          t("Excluded from AI: ", "AI 已排除 ") +
-            (pending.length - allowed.length),
-        ),
-      );
-    menu.replaceChildren(
-      btn(t("AI settings", "AI 设置"), "settings", settings),
-    );
-    if (!single)
-      menu.append(
-        btn(
-          t("Use local groups", "仅用本地分组"),
-          "mission",
-          async () => {
-            const rest = [...bucket(pending, host)].map(([h, list]) =>
-              mission(h, list),
-            );
-            await edit(combine(fixed, rest), base);
-            dialog.close();
-          },
-          "outline",
-        ),
-      );
-    if (config.base && allowed.length) menu.append(go);
-  };
-  force[1].onchange = compute;
-  compute();
-  modal(
-    single ? t("Re-group mission", "重新分组") : t("Organize tabs", "整理标签"),
-    single ? el("p", "", single.name) : force[0],
-    preview,
-    menu,
-  );
+  showOrganizer(single, {
+    records,
+    tabs,
+    prefs,
+    t,
+    lang,
+    btn,
+    modal,
+    dialog,
+    toast,
+    edit,
+    settings,
+    render,
+    job: () => activeJob,
+    setJob: (job) => (activeJob = job),
+    latestPrefs: () => prefs,
+  });
 }
-
 async function start() {
   dialog.addEventListener("close", () => {
     if (!dialog.open) dialog.replaceChildren();

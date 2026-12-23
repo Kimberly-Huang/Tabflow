@@ -74,7 +74,7 @@ test("save only, read, unarchive, and open original without duplicating", async 
 test("review exact duplicates, then undo", async () => {
   await click("Review");
   assert.equal(document.querySelectorAll("dialog input:checked").length, 1);
-  await click("Close selected", "dialog");
+  await click("Close 1 selected", "dialog");
   assert.equal(chrome.tabs.list.length, 16);
   await click("Reopen", "#toast");
   assert.equal(chrome.tabs.list.length, 17);
