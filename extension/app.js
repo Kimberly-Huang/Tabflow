@@ -1,1579 +1,2003 @@
-/* ================================================================
-   TabFlow — Dashboard App v2.0 (Pure Extension Edition)
+import { $, el, icon, tile, input, select, field, check } from "./ui.js";
+import {
+  eligible,
+  protectedTab,
+  host,
+  bucket,
+  closeExact,
+  focus,
+  copies,
+  missing,
+  restore,
+  applyGroup,
+  snapshot,
+  same,
+  web,
+} from "./tabs.js";
+import {
+  uid,
+  migrate,
+  serial,
+  library,
+  writeItem,
+  savePage,
+  erase,
+  syncLibrary,
+  isItem,
+} from "./store.js";
+import {
+  reconcile,
+  mission,
+  move,
+  plan,
+  parseRules,
+  ruleFor,
+} from "./missions.js";
+import {
+  presets,
+  endpoint,
+  excluded,
+  payload,
+  request,
+  organize,
+} from "./ai.js";
 
-   Changes from v1:
-   ① chrome.storage.sync for cross-device saved tabs
-   ② AI grouping built directly into the extension (no server needed)
-      - API key stored in chrome.storage.sync
-      - Per-mission rename / re-group / manual drag support
-      - Caching: same tab fingerprint = instant load, zero tokens
-   ③ AI interaction overhaul — partial re-group, drag-to-reassign
-   ④ Honest privacy language helpers
-   ⑤ Multi-window dimension in card rendering
-   ================================================================ */
-
-'use strict';
-
-/* ----------------------------------------------------------------
-   STORAGE STRATEGY
-   We use chrome.storage.sync for "Saved for Later" and AI config
-   so data follows the user across devices on the same Google account.
-   chrome.storage.local is used for the AI mission cache (machine-
-   specific, large payloads that might exceed sync quota).
-   ---------------------------------------------------------------- */
-
-const SYNC_KEYS = {
-  DEFERRED:    'deferred',       // saved-for-later tabs (sync)
-  AI_CONFIG:   'aiConfig',       // { apiKey, baseUrl, model } (sync)
-  CUSTOM_RULES:'customRules',    // plain-English grouping prefs (sync)
-};
-
-const LOCAL_KEYS = {
-  MISSION_CACHE: 'missionCache', // { fingerprint, missions[] } (local)
-};
-
-/* ----------------------------------------------------------------
-   CHROME TABS — Direct API Access
-   ---------------------------------------------------------------- */
-
-let openTabs = [];
-
-async function fetchOpenTabs() {
-  try {
-    const extensionId = chrome.runtime.id;
-    const newtabUrl   = `chrome-extension://${extensionId}/index.html`;
-    const tabs        = await chrome.tabs.query({});
-    openTabs = tabs.map(t => ({
-      id:       t.id,
-      url:      t.url,
-      title:    t.title,
-      windowId: t.windowId,
-      active:   t.active,
-      isTabOut: t.url === newtabUrl || t.url === 'chrome://newtab/',
-    }));
-  } catch {
-    openTabs = [];
-  }
-}
-
-async function closeTabsByUrls(urls) {
-  if (!urls || urls.length === 0) return;
-  const targetHostnames = [];
-  const exactUrls = new Set();
-  for (const u of urls) {
-    if (u.startsWith('file://')) { exactUrls.add(u); }
-    else { try { targetHostnames.push(new URL(u).hostname); } catch {} }
-  }
-  const allTabs = await chrome.tabs.query({});
-  const toClose = allTabs.filter(tab => {
-    const tabUrl = tab.url || '';
-    if (tabUrl.startsWith('file://') && exactUrls.has(tabUrl)) return true;
-    try { const h = new URL(tabUrl).hostname; return h && targetHostnames.includes(h); }
-    catch { return false; }
-  }).map(tab => tab.id);
-  if (toClose.length > 0) await chrome.tabs.remove(toClose);
-  await fetchOpenTabs();
-}
-
-async function closeTabsExact(urls) {
-  if (!urls || urls.length === 0) return;
-  const urlSet  = new Set(urls);
-  const allTabs = await chrome.tabs.query({});
-  const toClose = allTabs.filter(t => urlSet.has(t.url)).map(t => t.id);
-  if (toClose.length > 0) await chrome.tabs.remove(toClose);
-  await fetchOpenTabs();
-}
-
-async function focusTab(url) {
-  if (!url) return;
-  const allTabs       = await chrome.tabs.query({});
-  const currentWindow = await chrome.windows.getCurrent();
-  let matches = allTabs.filter(t => t.url === url);
-  if (matches.length === 0) {
+const { local, session, sync } = chrome.storage;
+let prefs = {},
+  tabs = [],
+  records = [],
+  spaces = [],
+  saved = [],
+  current,
+  view = "tabs",
+  scope = "all",
+  order = "size",
+  layout = "grid",
+  query = "",
+  filter = "",
+  selected = new Map(),
+  expanded = new Set(),
+  picking = false,
+  windows = [],
+  activeJob = null,
+  serialNo = 0,
+  timer,
+  refreshTimer,
+  dragged,
+  initial = true;
+const dialog = $("modal");
+const lang = () =>
+  prefs.lang || ((navigator.language || "").startsWith("zh") ? "zh" : "en");
+const t = (en, zh) => (lang() === "zh" ? zh : en);
+const count = (n, en, zh) =>
+  t(n + " " + en + (n === 1 ? "" : "s"), n + " " + zh);
+const windowName = (id) =>
+  t("Window ", "窗口 ") + (windows.indexOf(id) + 1 || "–");
+const title = (p) => p.title || p.url;
+const matches = (...text) =>
+  !query || text.join(" ").toLowerCase().includes(query);
+const theme = matchMedia("(prefers-color-scheme: dark)");
+const names = () => ({
+  tabs: t("Open tabs", "打开的标签"),
+  mission: t("Missions", "任务"),
+  spaces: t("Workspaces", "工作集"),
+  book: t("Read later", "稍后阅读"),
+  archive: t("Archive", "已归档"),
+});
+function btn(label, glyph, fn, cls = "", only = false) {
+  const b = el(
+    "button",
+    cls + (only ? " icon" : ""),
+    glyph && icon(glyph),
+    only ? null : label,
+  );
+  b.type = "button";
+  b.title = label;
+  b.setAttribute("aria-label", label);
+  b.onclick = async (e) => {
+    if (b.disabled) return;
     try {
-      const targetHost = new URL(url).hostname;
-      matches = allTabs.filter(t => { try { return new URL(t.url).hostname === targetHost; } catch { return false; } });
-    } catch {}
-  }
-  if (matches.length === 0) return;
-  const match = matches.find(t => t.windowId !== currentWindow.id) || matches[0];
-  await chrome.tabs.update(match.id, { active: true });
-  await chrome.windows.update(match.windowId, { focused: true });
-}
-
-async function closeDuplicateTabs(urls, keepOne = true) {
-  const allTabs = await chrome.tabs.query({});
-  const toClose = [];
-  for (const url of urls) {
-    const matching = allTabs.filter(t => t.url === url);
-    if (keepOne) {
-      const keep = matching.find(t => t.active) || matching[0];
-      for (const tab of matching) { if (tab.id !== keep.id) toClose.push(tab.id); }
-    } else {
-      for (const tab of matching) toClose.push(tab.id);
+      const pending = fn(e);
+      if (pending?.then) {
+        b.disabled = true;
+        await pending;
+      }
+    } catch (err) {
+      fail(err);
+    } finally {
+      b.disabled = false;
     }
-  }
-  if (toClose.length > 0) await chrome.tabs.remove(toClose);
-  await fetchOpenTabs();
-}
-
-async function closeTabOutDupes() {
-  const extensionId = chrome.runtime.id;
-  const newtabUrl   = `chrome-extension://${extensionId}/index.html`;
-  const allTabs     = await chrome.tabs.query({});
-  const currentWindow = await chrome.windows.getCurrent();
-  const tabOutTabs  = allTabs.filter(t => t.url === newtabUrl || t.url === 'chrome://newtab/');
-  if (tabOutTabs.length <= 1) return;
-  const keep =
-    tabOutTabs.find(t => t.active && t.windowId === currentWindow.id) ||
-    tabOutTabs.find(t => t.active) ||
-    tabOutTabs[0];
-  const toClose = tabOutTabs.filter(t => t.id !== keep.id).map(t => t.id);
-  if (toClose.length > 0) await chrome.tabs.remove(toClose);
-  await fetchOpenTabs();
-}
-
-
-/* ----------------------------------------------------------------
-   SAVED FOR LATER — chrome.storage.SYNC (cross-device)
-
-   FIX ④: We now use storage.sync so saved tabs follow the user
-   across all devices signed into the same Chrome profile.
-   NOTE: sync quota is ~100KB total / ~8KB per item. We guard
-   against overflow by limiting total saved items to 200.
-   ---------------------------------------------------------------- */
-
-async function saveTabForLater(tab) {
-  const result   = await chrome.storage.sync.get(SYNC_KEYS.DEFERRED);
-  const deferred = result[SYNC_KEYS.DEFERRED] || [];
-  // Guard against sync quota overflow
-  if (deferred.length >= 200) {
-    showToast('Saved list is full (200 max). Archive some items first.');
-    return false;
-  }
-  deferred.push({
-    id:        Date.now().toString(),
-    url:       tab.url,
-    title:     tab.title,
-    savedAt:   new Date().toISOString(),
-    completed: false,
-    dismissed: false,
-  });
-  await chrome.storage.sync.set({ [SYNC_KEYS.DEFERRED]: deferred });
-  return true;
-}
-
-async function getSavedTabs() {
-  const result   = await chrome.storage.sync.get(SYNC_KEYS.DEFERRED);
-  const deferred = result[SYNC_KEYS.DEFERRED] || [];
-  const visible  = deferred.filter(t => !t.dismissed);
-  return {
-    active:   visible.filter(t => !t.completed),
-    archived: visible.filter(t => t.completed),
   };
+  return b;
 }
-
-async function checkOffSavedTab(id) {
-  const result   = await chrome.storage.sync.get(SYNC_KEYS.DEFERRED);
-  const deferred = result[SYNC_KEYS.DEFERRED] || [];
-  const tab      = deferred.find(t => t.id === id);
-  if (tab) { tab.completed = true; tab.completedAt = new Date().toISOString(); }
-  await chrome.storage.sync.set({ [SYNC_KEYS.DEFERRED]: deferred });
+const ib = (label, glyph, fn, cls = "") => btn(label, glyph, fn, cls, true);
+function toast(text, action) {
+  clearTimeout(timer);
+  $("toast").replaceChildren(text, ...(action ? [action] : []));
+  $("toast").hidden = false;
+  timer = setTimeout(() => ($("toast").hidden = true), action ? 11000 : 4500);
 }
-
-async function dismissSavedTab(id) {
-  const result   = await chrome.storage.sync.get(SYNC_KEYS.DEFERRED);
-  const deferred = result[SYNC_KEYS.DEFERRED] || [];
-  const tab      = deferred.find(t => t.id === id);
-  if (tab) tab.dismissed = true;
-  await chrome.storage.sync.set({ [SYNC_KEYS.DEFERRED]: deferred });
+function fail(error) {
+  const message =
+    {
+      changed: t(
+        "Tabs changed. Review the current list.",
+        "标签已变化，请重新核对。",
+      ),
+      invalid: t("This file or URL is not supported.", "不支持此文件或网址。"),
+      format: t(
+        "Invalid AI reply. Your groups are unchanged.",
+        "AI 结果无效，保留原分组。",
+      ),
+      auth: t("Check your provider and key.", "请检查服务商和密钥。"),
+      limit: t(
+        "Request limit reached. Try later.",
+        "已达到请求限制，请稍后重试。",
+      ),
+      network: t(
+        "Connection failed. Check the endpoint and its origin policy.",
+        "连接失败，请检查地址与跨域设置。",
+      ),
+      service: t(
+        "Check the endpoint and model name.",
+        "请检查接口地址和模型名称。",
+      ),
+      timeout: t("The provider timed out.", "模型请求超时。"),
+      cancelled: t("Canceled.", "已取消。"),
+      endpoint: t(
+        "Use an HTTPS endpoint or local loopback URL.",
+        "请使用 HTTPS 或本机回环地址。",
+      ),
+      rule: t(
+        "Use one pattern => name per line.",
+        "每行格式为 匹配条件 => 任务名。",
+      ),
+      permission: t(
+        "Permission was not granted. Nothing was sent.",
+        "未获得权限，没有发送数据。",
+      ),
+    }[error?.message] ||
+    t(
+      "Operation failed. Check storage and permissions, then retry.",
+      "操作失败，请检查存储空间和权限后重试。",
+    );
+  if (dialog.open && $("issue")) $("issue").textContent = message;
+  else toast(message);
+  schedule();
 }
-
-
-/* ----------------------------------------------------------------
-   AI CONFIG — chrome.storage.sync (cross-device)
-
-   FIX ①: API key + provider config lives in storage.sync.
-   This means once you set your key on your work computer, it
-   automatically works on your home computer too.
-   ---------------------------------------------------------------- */
-
-async function getAIConfig() {
-  const result = await chrome.storage.sync.get(SYNC_KEYS.AI_CONFIG);
-  return result[SYNC_KEYS.AI_CONFIG] || null;
+function modal(name, ...nodes) {
+  const h = el("h2", "", name);
+  h.id = "modalTitle";
+  const issue = el("p", "danger");
+  issue.id = "issue";
+  issue.role = "alert";
+  dialog.replaceChildren(
+    el(
+      "div",
+      "dialogtitle",
+      h,
+      ib(t("Close", "关闭"), "close", () => dialog.close()),
+    ),
+    ...nodes,
+    issue,
+  );
+  if (!dialog.open) dialog.showModal();
+  dialog.scrollTop = 0;
 }
-
-async function saveAIConfig(config) {
-  await chrome.storage.sync.set({ [SYNC_KEYS.AI_CONFIG]: config });
+const actions = (...buttons) =>
+  el(
+    "div",
+    "actions",
+    btn(t("Cancel", "取消"), null, () => dialog.close()),
+    ...buttons,
+  );
+function confirmBox(name, info, run, label = t("Confirm", "确认")) {
+  modal(
+    name,
+    el("p", "", info),
+    actions(
+      btn(
+        label,
+        null,
+        async () => {
+          await run();
+          dialog.close();
+          await load();
+        },
+        "primary",
+      ),
+    ),
+  );
 }
-
-async function getCustomRules() {
-  const result = await chrome.storage.sync.get(SYNC_KEYS.CUSTOM_RULES);
-  return result[SYNC_KEYS.CUSTOM_RULES] || '';
+function ask(name, value, run) {
+  const box = input(value);
+  box.maxLength = 80;
+  const save = btn(
+    t("Save", "保存"),
+    "check",
+    async () => {
+      if (!box.value.trim()) return box.focus();
+      await run(box.value.trim());
+      dialog.close();
+      await load();
+    },
+    "primary",
+  );
+  box.onkeydown = (e) => {
+    if (e.key === "Enter" && !e.isComposing) save.click();
+  };
+  modal(name, field(t("Name", "名称"), box), actions(save));
+  box.select();
 }
-
-async function saveCustomRules(rules) {
-  await chrome.storage.sync.set({ [SYNC_KEYS.CUSTOM_RULES]: rules });
+const schedule = () => {
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => load().catch(failRead), 120);
+};
+function failRead() {
+  $("content").replaceChildren(
+    el(
+      "div",
+      "empty",
+      t("Could not read your tabs or storage.", "读取标签或存储失败。"),
+      btn(t("Reload", "重新加载"), null, () => location.reload(), "primary"),
+    ),
+  );
 }
-
-
-/* ----------------------------------------------------------------
-   AI MISSION CACHE — chrome.storage.local (machine-local)
-
-   The cache stores the last AI grouping alongside a "fingerprint"
-   of the tab set that produced it. If the fingerprint matches,
-   we serve the cached result instantly (zero tokens).
-
-   Fingerprint = sorted list of "title::url" joined with |
-   ---------------------------------------------------------------- */
-
-function computeFingerprint(tabs) {
-  return tabs
-    .map(t => `${t.title || ''}::${t.url || ''}`)
-    .sort()
-    .join('|');
-}
-
-async function getCachedMissions(fingerprint) {
-  const result = await chrome.storage.local.get(LOCAL_KEYS.MISSION_CACHE);
-  const cache  = result[LOCAL_KEYS.MISSION_CACHE];
-  if (cache && cache.fingerprint === fingerprint) return cache.missions;
-  return null;
-}
-
-async function setCachedMissions(fingerprint, missions) {
-  await chrome.storage.local.set({
-    [LOCAL_KEYS.MISSION_CACHE]: { fingerprint, missions, cachedAt: Date.now() },
-  });
-}
-
-async function clearMissionCache() {
-  await chrome.storage.local.remove(LOCAL_KEYS.MISSION_CACHE);
-}
-
-
-/* ----------------------------------------------------------------
-   AI GROUPING ENGINE
-
-   FIX ②: AI runs directly in the extension background via fetch()
-   to the user's configured LLM provider. No local server needed.
-
-   FIX ③ (privacy): We only send tab titles + URLs to the AI.
-   The privacy notice in the UI is clear about this.
-
-   Response shape:
-   {
-     missions: [
-       { name: "...", emoji: "...", tabUrls: ["https://..."] },
-       ...
-     ],
-     wittyComment: "..."
-   }
-   ---------------------------------------------------------------- */
-
-async function organizeWithAI(tabs) {
-  const config = await getAIConfig();
-  if (!config || !config.apiKey) {
-    return { error: 'no-config' };
+async function load() {
+  const n = ++serialNo;
+  const [all, win, data] = await Promise.all([
+    chrome.tabs.query({}),
+    chrome.windows.getCurrent(),
+    local.get(["prefs", "records", "spaces"]),
+  ]);
+  const libraryRows = await library(false);
+  if (n !== serialNo) return;
+  prefs = data.prefs || {};
+  records = data.records || [];
+  spaces = data.spaces || [];
+  saved = libraryRows;
+  current = win.id;
+  tabs = all.filter(eligible);
+  windows = [
+    current,
+    ...new Set(tabs.map((t) => t.windowId).filter((id) => id !== current)),
+  ];
+  for (const [id, s] of selected)
+    if (
+      !same(
+        tabs.find((t) => t.id === id),
+        s,
+      )
+    )
+      selected.delete(id);
+  if (initial) {
+    layout = prefs.layout || layout;
+    initial = false;
   }
-
-  const fingerprint = computeFingerprint(tabs);
-  const cached      = await getCachedMissions(fingerprint);
-  if (cached) return { missions: cached, wittyComment: null, fromCache: true };
-
-  const customRules = await getCustomRules();
-
-  const tabList = tabs
-    .map((t, i) => `[${i}] ${t.title || '(no title)'} — ${t.url}`)
-    .join('\n');
-
-  const systemPrompt = `You are a tab organizer. Group browser tabs into named "missions" based on what the user is actually working on. Each mission should have a short memorable name (2–4 words), a relevant emoji, and a list of tab URLs that belong to it.
-
-Rules:
-- Merge tabs that are clearly part of the same task or project.
-- Do not create missions with only 1 tab unless it is truly standalone.
-- If there are tabs with no clear pattern, put them in a "Miscellaneous" mission.
-- Every tab must appear in exactly one mission.
-- Return ONLY valid JSON, no markdown fences, no explanation.
-${customRules ? `\nUser's custom rules:\n${customRules}` : ''}
-
-Response format:
-{
-  "missions": [
-    { "name": "Mission Name", "emoji": "🔬", "tabUrls": ["https://..."] }
-  ],
-  "wittyComment": "A short, clever one-liner about the user's tab habits (max 15 words)"
-}`;
-
-  const userMessage = `Here are my open tabs:\n${tabList}`;
-
-  try {
-    const baseUrl = (config.baseUrl || 'https://api.openai.com').replace(/\/$/, '');
-    const model   = config.model || 'gpt-4o-mini';
-
-    const res = await fetch(`${baseUrl}/v1/chat/completions`, {
-      method:  'POST',
-      headers: {
-        'Content-Type':  'application/json',
-        'Authorization': `Bearer ${config.apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: 2000,
-        temperature: 0.3,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user',   content: userMessage },
+  render();
+}
+async function update(key, old, value) {
+  await serial(async () => {
+    const data = await local.get(key);
+    if (JSON.stringify(data[key] || []) !== JSON.stringify(old))
+      throw Error("changed");
+    await local.set({ [key]: value });
+  });
+  await load();
+}
+async function edit(next, base = records) {
+  await update("records", base, next);
+  if (view !== "mission") navigate("mission");
+  else clearSelection();
+  toast(
+    t("Missions updated", "已更新任务"),
+    btn(t("Undo", "撤销"), "undo", async () => {
+      await update("records", next, base);
+      $("toast").hidden = true;
+    }),
+  );
+}
+function clearSelection() {
+  selected.clear();
+  picking = false;
+  render();
+}
+function navigate(to, mode = "") {
+  view = to;
+  filter = mode;
+  query = "";
+  $("search").value = "";
+  scope = "all";
+  expanded.clear();
+  clearSelection();
+}
+function render() {
+  document.documentElement.lang = lang() === "zh" ? "zh-CN" : "en";
+  document.documentElement.dataset.theme =
+    prefs.theme === "system" || !prefs.theme
+      ? theme.matches
+        ? "dark"
+        : "light"
+      : prefs.theme;
+  const labels = names(),
+    { groups, free } = reconcile(records, tabs);
+  const stats = {
+    tabs: tabs.length,
+    mission: groups.length,
+    spaces: spaces.length,
+    book: saved.filter((r) => !r.completed).length,
+    archive: saved.filter((r) => r.completed).length,
+  };
+  $("search").placeholder = t(
+    "Search tabs, missions and saved pages",
+    "搜索标签、任务和收藏页面",
+  );
+  $("search").setAttribute("aria-label", $("search").placeholder);
+  $("nav").replaceChildren(
+    ...Object.entries(labels).map(([id, name]) => {
+      const b = btn(
+        name,
+        id,
+        () => navigate(id),
+        !query && id === view ? "active" : "",
+      );
+      b.append(el("small", "", String(stats[id])));
+      if (!query && view === id) b.setAttribute("aria-current", "page");
+      return b;
+    }),
+  );
+  $("rail").replaceChildren(
+    btn(t("New workspace", "新建工作集"), "plus", () =>
+      saveSpace(tabs.filter((t) => t.windowId === current)),
+    ),
+    el("p", "muted", t("TabFlow 3.0 · Local first", "TabFlow 3.0 · 本地优先")),
+  );
+  $("tools").replaceChildren(
+    activeJob
+      ? btn(
+          t("Cancel AI", "取消 AI"),
+          "close",
+          () => activeJob.abort(),
+          "outline",
+        )
+      : btn(t("Organize", "整理标签"), "ai", () => organizer(), "primary"),
+    ib(t("Settings", "设置"), "settings", settings),
+  );
+  const scoped =
+    scope === "all" ? tabs : tabs.filter((t) => String(t.windowId) === scope);
+  const dupes = copies(scoped, current),
+    extra = dupes.reduce((n, g) => n + g.length - 1, 0);
+  const visible =
+    filter === "dupes"
+      ? dupes.flat()
+      : filter === "pinned"
+        ? scoped.filter((t) => t.pinned)
+        : scoped;
+  const date = new Intl.DateTimeFormat(lang() === "zh" ? "zh-CN" : "en", {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+  }).format(new Date());
+  const subtitle = {
+    tabs:
+      count(visible.length, "tab", "个标签") +
+      " · " +
+      count(new Set(visible.map((t) => t.windowId)).size, "window", "个窗口"),
+    mission:
+      count(groups.length, "mission", "项任务") +
+      " · " +
+      t(free.length + " unassigned", free.length + " 个待整理"),
+    spaces: t(
+      "Resume a set of pages without opening duplicates.",
+      "继续之前的工作，仅补开缺少的页面。",
+    ),
+    book: t("Pages you set aside for later.", "留给以后阅读的页面。"),
+    archive: t("Pages marked as read.", "已完成阅读的页面。"),
+  };
+  $("intro").replaceChildren(
+    el("div", "eyebrow", date),
+    el("h1", "", query ? t("Search results", "搜索结果") : labels[view]),
+    el(
+      "p",
+      "",
+      query
+        ? t("Across all windows and collections", "所有窗口与收藏")
+        : subtitle[view],
+    ),
+  );
+  const bar = $("bar"),
+    notice = $("notice"),
+    content = $("content");
+  bar.replaceChildren();
+  notice.replaceChildren();
+  content.replaceChildren();
+  content.setAttribute("aria-busy", "false");
+  content.className = query ? "list" : layout;
+  if (query) {
+    searchResults();
+    return;
+  }
+  if (view === "tabs") {
+    bar.append(
+      select(
+        t("Window", "窗口"),
+        [
+          ["all", t("All windows", "所有窗口")],
+          ...windows.map((id) => [
+            String(id),
+            windowName(id) + (id === current ? t(" · Current", " · 当前") : ""),
+          ]),
         ],
-      }),
+        scope,
+        (v) => {
+          scope = v;
+          clearSelection();
+        },
+      ),
+      select(
+        t("Filter", "筛选"),
+        [
+          ["", t("All tabs", "全部标签")],
+          ["dupes", t("Duplicates", "重复标签")],
+          ["pinned", t("Pinned", "已固定")],
+        ],
+        filter,
+        (v) => {
+          filter = v;
+          clearSelection();
+        },
+      ),
+      select(
+        t("Order", "排序"),
+        [
+          ["size", t("Most tabs", "数量优先")],
+          ["recent", t("Recent", "最近使用")],
+          ["name", t("Site A–Z", "域名排序")],
+        ],
+        order,
+        (v) => {
+          order = v;
+          render();
+        },
+      ),
+    );
+    if (extra && filter !== "pinned")
+      notice.append(
+        el(
+          "div",
+          "banner flex",
+          icon("duplicate"),
+          el(
+            "strong",
+            "",
+            t(
+              extra +
+                " extra " +
+                (extra === 1 ? "copy" : "copies") +
+                " across " +
+                dupes.length +
+                " URLs",
+              extra + " 个重复标签，涉及 " + dupes.length + " 个网址",
+            ),
+          ),
+          btn(
+            t("Review", "核对重复项"),
+            "right",
+            () => review(dupes.flat(), true),
+            "outline",
+          ),
+        ),
+      );
+  }
+  if (["tabs", "mission"].includes(view)) {
+    if (tabs.length)
+      bar.append(
+        btn(
+          picking ? t("Done", "完成") : t("Select", "多选"),
+          "check",
+          () => {
+            picking ? clearSelection() : ((picking = true), render());
+          },
+          "push " + (picking ? "done" : "outline"),
+        ),
+      );
+    if (view === "tabs" && visible.length)
+      bar.append(
+        ib(
+          t("More actions", "更多操作"),
+          "more",
+          () => listActions(visible),
+          "outline",
+        ),
+      );
+    if (view === "mission")
+      bar.append(
+        btn(
+          t("New mission", "新建任务"),
+          "plus",
+          () => chooseTabs(),
+          "outline",
+        ),
+      );
+  } else if (view === "spaces")
+    bar.append(
+      btn(
+        t("New workspace", "新建工作集"),
+        "plus",
+        () => saveSpace(tabs),
+        "outline",
+      ),
+    );
+  else if (view === "archive" && stats.archive)
+    bar.append(
+      btn(
+        t("Clear archive", "清空归档"),
+        "trash",
+        () =>
+          confirmBox(
+            t("Clear archive?", "清空归档？"),
+            t("This deletes all archived links.", "将删除所有已归档的链接。"),
+            async () => {
+              for (const r of saved.filter((s) => s.completed))
+                await erase(r, prefs.sync);
+            },
+          ),
+        "outline danger",
+      ),
+    );
+  bar.append(
+    el(
+      "div",
+      "pair" + (!["tabs", "mission"].includes(view) ? " push" : ""),
+      ...["grid", "list"].map((id) =>
+        ib(
+          id === "grid" ? t("Grid", "网格") : t("List", "列表"),
+          id,
+          async () => {
+            layout = id;
+            render();
+            await local.set({ prefs: { ...prefs, layout } });
+          },
+          layout === id ? "active" : "",
+        ),
+      ),
+    ),
+  );
+  if (picking)
+    notice.prepend(
+      el(
+        "div",
+        "banner flex",
+        el(
+          "strong",
+          "",
+          t(selected.size + " selected", "已选 " + selected.size + " 项"),
+        ),
+        btn(t("Select all", "全选"), null, () => {
+          (view === "tabs" ? visible : tabs).forEach((t) =>
+            selected.set(t.id, t),
+          );
+          render();
+        }),
+        ...(selected.size
+          ? [
+              btn(t("Move", "移动"), "move", () =>
+                moveTo([...selected.values()]),
+              ),
+              btn(t("Save set", "保存工作集"), "spaces", () =>
+                saveSpace([...selected.values()]),
+              ),
+              btn(
+                t("Close", "关闭"),
+                "close",
+                () => review([...selected.values()]),
+                "danger",
+              ),
+            ]
+          : []),
+      ),
+    );
+  if (view === "tabs") {
+    const bySite = [...bucket(visible, host)];
+    if (order === "recent")
+      for (const [, list] of bySite)
+        list.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+    bySite.sort(([a, x], [b, y]) =>
+      order === "name"
+        ? a.localeCompare(b)
+        : order === "recent"
+          ? (y[0].lastAccessed || 0) - (x[0].lastAccessed || 0)
+          : y.length - x.length || a.localeCompare(b),
+    );
+    for (const [site, list] of bySite) content.append(card(site, list));
+  } else if (view === "mission") {
+    for (const g of groups) content.append(card(g.name, g.tabs, g));
+    if (free.length)
+      content.append(card(t("Unassigned", "待整理"), free, { id: "free" }));
+  } else if (view === "spaces") {
+    for (const s of spaces) content.append(spaceCard(s));
+  } else
+    for (const s of saved.filter((s) => !!s.completed === (view === "archive")))
+      content.append(el("div", "card", savedRow(s)));
+  if (!content.children.length) empty();
+}
+function empty() {
+  const info = {
+    tabs: t(
+      "Open a website or change the filters to see tabs here.",
+      "打开网页或更改筛选条件即可查看标签。",
+    ),
+    mission: t(
+      "Open some pages, then organize them into tasks.",
+      "打开网页后即可整理为任务。",
+    ),
+    spaces: t(
+      "Save related tabs together and resume them later.",
+      "将相关标签一起保存，下次继续。",
+    ),
+    book: t(
+      "Use the bookmark button beside a tab to save it here.",
+      "点击标签旁的书签按钮即可保存在这里。",
+    ),
+    archive: t(
+      "Mark a saved page as read to move it here.",
+      "将收藏页标记为已读后会显示在这里。",
+    ),
+  };
+  $("content").append(
+    el(
+      "div",
+      "empty",
+      el("div", "stamp", icon(query ? "search" : view)),
+      el(
+        "h2",
+        "",
+        query
+          ? t("No matches", "没有匹配结果")
+          : view === "tabs" && !filter
+            ? t("A fresh start", "从这里开始")
+            : t("Nothing here yet", "这里还没有内容"),
+      ),
+      el(
+        "p",
+        "",
+        query
+          ? t(
+              "Try a site name or part of a title.",
+              "试着搜索网站名或部分标题。",
+            )
+          : info[view],
+      ),
+      !query && view !== "tabs"
+        ? btn(
+            t("See open tabs", "查看打开的标签"),
+            "tabs",
+            () => navigate("tabs"),
+            "outline",
+          )
+        : null,
+    ),
+  );
+}
+function searchResults() {
+  const { groups } = reconcile(records, tabs);
+  const matching = new Set(
+    groups
+      .filter((g) => matches(g.name))
+      .flatMap((g) => g.tabs.map((t) => t.id)),
+  );
+  const results = tabs.filter(
+    (t) => matches(t.title, t.url) || matching.has(t.id),
+  );
+  const add = (name, rows) => {
+    if (rows.length)
+      $("content").append(
+        el(
+          "div",
+          "card",
+          el(
+            "div",
+            "group-head",
+            el("h3", "", name),
+            el("small", "", String(rows.length)),
+          ),
+          ...rows,
+        ),
+      );
+  };
+  add(
+    names().tabs,
+    results.map((p) => tabRow(p, true)),
+  );
+  for (const id of ["book", "archive"])
+    add(
+      names()[id],
+      saved
+        .filter(
+          (s) =>
+            !!s.completed === (id === "archive") && matches(s.title, s.url),
+        )
+        .map(savedRow),
+    );
+  for (const s of spaces.filter((s) =>
+    matches(s.name, s.note, ...s.pages.map((p) => p.title + " " + p.url)),
+  ))
+    $("content").append(spaceCard(s));
+  if (!$("content").children.length) empty();
+}
+function card(name, list, g) {
+  const real = g && g.id !== "free";
+  const key = g?.id || name;
+  const box = el("section", "card");
+  const label = el("h3", "", name);
+  const n = new Set(list.map((t) => t.windowId)).size;
+  const desc =
+    count(list.length, "tab", "个标签") +
+    (n > 1 ? " · " + count(n, "window", "个窗口") : "");
+  box.append(
+    el(
+      "div",
+      "group-head",
+      g ? el("span", "tile", icon(g.locked ? "lock" : "mission")) : tile(name),
+      el("div", "", label, el("small", "", desc)),
+      ib(
+        t("Actions for ", "更多操作 ") + name,
+        "more",
+        () => groupMenu(name, list, real ? g : null),
+        "push",
+      ),
+    ),
+  );
+  const limit = expanded.has(key) ? list.length : layout === "list" ? 12 : 6;
+  for (const p of list.slice(0, limit)) box.append(tabRow(p, !!g || n > 1));
+  const foot = el("div", "foot");
+  if (list.length > limit)
+    foot.append(
+      btn(
+        t(
+          "Show " + (list.length - limit) + " more",
+          "再显示 " + (list.length - limit) + " 项",
+        ),
+        null,
+        () => {
+          expanded.add(key);
+          render();
+        },
+        "subtle",
+      ),
+    );
+  else
+    foot.append(
+      btn(
+        t("Save set", "保存工作集"),
+        "spaces",
+        () => saveSpace(list, name),
+        "subtle",
+      ),
+    );
+  foot.append(
+    btn(t("Review & close", "核对并关闭"), null, () => review(list), "muted"),
+  );
+  box.append(foot);
+  if (real) {
+    box.ondragover = (e) => {
+      if (dragged) {
+        e.preventDefault();
+        box.classList.add("over");
+      }
+    };
+    box.ondragleave = () => box.classList.remove("over");
+    box.ondrop = (e) => {
+      e.preventDefault();
+      box.classList.remove("over");
+      if (dragged) edit(move(records, tabs, [dragged.id], g.id)).catch(fail);
+      dragged = null;
+    };
+  }
+  return box;
+}
+function tabRow(p, details) {
+  const jump = btn(title(p), null, () => focus(p), "jump");
+  jump.title = title(p) + " · " + host(p) + " · " + windowName(p.windowId);
+  if (details)
+    jump.append(el("small", "", host(p) + " · " + windowName(p.windowId)));
+  const row = el("div", "row");
+  if (picking && !query) {
+    const choice = input("", "checkbox");
+    choice.checked = selected.has(p.id);
+    choice.setAttribute("aria-label", t("Select ", "选择 ") + title(p));
+    choice.onchange = () => {
+      choice.checked ? selected.set(p.id, p) : selected.delete(p.id);
+      render();
+    };
+    row.append(choice);
+  } else if (details) row.append(tile(host(p)));
+  if (p.pinned || p.audible) {
+    const mark = icon(p.pinned ? "pin" : "sound");
+    mark.classList.add("ind");
+    row.append(mark);
+  }
+  row.append(
+    jump,
+    ib(t("Save for later · ", "仅保存 · ") + title(p), "book", () =>
+      saveOne(p, false),
+    ),
+    ib(t("Tab options · ", "标签操作 · ") + title(p), "more", () => tabMenu(p)),
+  );
+  if (!protectedTab(p))
+    row.append(
+      ib(t("Close · ", "关闭 · ") + title(p), "close", () => removePages([p])),
+    );
+  if (view === "mission") {
+    row.draggable = true;
+    row.ondragstart = (e) => {
+      dragged = p;
+      e.dataTransfer.setData("text/plain", String(p.id));
+    };
+    row.ondragend = () => (dragged = null);
+  }
+  return row;
+}
+function savedRow(s) {
+  const link = btn(title(s), null, () => openLink(s.url), "jump");
+  link.append(el("small", "", host(s)));
+  link.title = s.url;
+  return el(
+    "div",
+    "row",
+    tile(host(s)),
+    link,
+    ib(
+      s.completed ? t("Mark unread", "恢复未读") : t("Mark read", "标为已读"),
+      s.completed ? "undo" : "check",
+      async () => {
+        if (!(await writeItem({ ...s, completed: !s.completed }, prefs.sync)))
+          toast(
+            t("Updated locally. Sync pending.", "已在本机更新，等待同步。"),
+          );
+        await load();
+      },
+    ),
+    ib(t("Delete", "删除"), "trash", () =>
+      confirmBox(t("Delete saved page?", "删除收藏？"), title(s), () =>
+        erase(s, prefs.sync),
+      ),
+    ),
+  );
+}
+async function openLink(url) {
+  if (!web(url)) throw Error("invalid");
+  const found = tabs.find((t) => t.url === url);
+  if (found) await focus(found);
+  else await chrome.tabs.create({ url });
+}
+async function saveOne(p, close) {
+  const { synced } = await savePage(p, prefs.sync);
+  dialog.close();
+  if (close && synced) return removePages([p]);
+  toast(
+    synced
+      ? t("Saved for later", "已保存至稍后阅读")
+      : t(
+          "Saved locally. Sync pending, tab kept open.",
+          "已在本机保存，等待同步，原标签已保留。",
+        ),
+  );
+  await load();
+}
+function tabMenu(p) {
+  modal(
+    title(p),
+    el("p", "muted", host(p) + " · " + windowName(p.windowId)),
+    el(
+      "div",
+      "menu",
+      btn(t("Move to mission", "移至任务"), "move", () => moveTo([p])),
+      btn(t("Save for later", "仅保存"), "book", () => saveOne(p, false)),
+      !protectedTab(p)
+        ? btn(t("Save and close", "保存并关闭"), "archive", () =>
+            saveOne(p, true),
+          )
+        : el("p", "muted", t("Protected tab", "已保护标签")),
+    ),
+  );
+}
+function listActions(list) {
+  modal(
+    t("Visible tabs", "当前显示的标签"),
+    el(
+      "div",
+      "menu",
+      btn(t("Save workspace", "保存工作集"), "spaces", () => saveSpace(list)),
+      btn(
+        t("Review & close all visible", "核对并关闭当前显示的标签"),
+        "close",
+        () => review(list),
+        "danger",
+      ),
+    ),
+  );
+}
+function groupMenu(name, list, g) {
+  const base = records;
+  const opts = el(
+    "div",
+    "menu",
+    btn(t("Save as workspace", "保存为工作集"), "spaces", () =>
+      saveSpace(list, name),
+    ),
+    btn(t("Move or merge", "移动或合并"), "move", () => moveTo(list)),
+    btn(t("Show by window", "按窗口查看"), "tabs", () => byWindow(name, list)),
+  );
+  if (g)
+    opts.prepend(
+      btn(t("Rename", "重命名"), "edit", () =>
+        ask(t("Rename mission", "重命名任务"), name, (n) =>
+          edit(
+            base.map((r) =>
+              r.id === g.id ? { ...r, name: n, locked: true } : r,
+            ),
+            base,
+          ),
+        ),
+      ),
+      btn(
+        g.locked ? t("Unlock", "解除锁定") : t("Lock mission", "锁定任务"),
+        "lock",
+        async () => {
+          await edit(
+            base.map((r) => (r.id === g.id ? { ...r, locked: !r.locked } : r)),
+            base,
+          );
+          dialog.close();
+        },
+      ),
+      btn(t("Split manually", "手动拆分"), "plus", () => chooseTabs(list)),
+      btn(t("Re-group with AI", "用 AI 拆分"), "ai", () => organizer(g)),
+    );
+  const targets = list.filter(
+    (p) => p.windowId === current && !protectedTab(p) && p.groupId === -1,
+  );
+  if (targets.length)
+    opts.append(
+      btn(t("Create Chrome group", "创建 Chrome 原生组"), "tabs", () =>
+        confirmBox(
+          name,
+          t(
+            "Group " +
+              targets.length +
+              " ungrouped, unprotected tabs in this window. This may move tabs together.",
+            "将当前窗口 " +
+              targets.length +
+              " 个未分组、未保护标签移到同一原生组。",
+          ),
+          async () => {
+            const id = await applyGroup(targets, current, name);
+            toast(
+              t("Chrome group created", "已创建原生组"),
+              btn(t("Ungroup", "取消分组"), "undo", async () => {
+                const ids = (await chrome.tabs.query({ groupId: id }))
+                  .filter((p) => targets.some((s) => same(p, s)))
+                  .map((p) => p.id);
+                if (ids.length) await chrome.tabs.ungroup(ids);
+                $("toast").hidden = true;
+              }),
+            );
+          },
+        ),
+      ),
+    );
+  if (g)
+    opts.append(
+      btn(
+        t("Dissolve mission · keep tabs", "解散任务并保留标签"),
+        "trash",
+        async () => {
+          await edit(
+            base.filter((r) => r.id !== g.id),
+            base,
+          );
+          dialog.close();
+        },
+        "danger",
+      ),
+    );
+  opts.append(
+    btn(
+      t("Review & close", "核对并关闭"),
+      "close",
+      () => review(list),
+      "danger",
+    ),
+  );
+  modal(name, opts);
+}
+function byWindow(name, list) {
+  const body = el("div", "scroll");
+  for (const [id, rows] of bucket(list, (p) => p.windowId))
+    body.append(
+      el("h3", "", windowName(id)),
+      ...rows.map((p) =>
+        btn(
+          title(p),
+          "arrow",
+          async () => {
+            dialog.close();
+            await focus(p);
+          },
+          "jump",
+        ),
+      ),
+      btn(
+        t("Review this window", "核对此窗口"),
+        "tabs",
+        () => review(rows),
+        "outline",
+      ),
+    );
+  modal(name, body);
+}
+function chooseTabs(list = tabs) {
+  const body = el("div", "scroll"),
+    chosen = new Set();
+  for (const p of list) {
+    const [line, c] = check(title(p) + " · " + windowName(p.windowId));
+    c.onchange = () => (c.checked ? chosen.add(p.id) : chosen.delete(p.id));
+    body.append(line);
+  }
+  modal(
+    t("Choose tabs", "选择标签"),
+    body,
+    actions(
+      btn(
+        t("Continue", "继续"),
+        "right",
+        () => {
+          if (chosen.size) moveTo(list.filter((p) => chosen.has(p.id)));
+          else throw Error("changed");
+        },
+        "primary",
+      ),
+    ),
+  );
+}
+function moveTo(rows) {
+  const base = records;
+  function perform(id, name) {
+    if (
+      !rows.every((r) =>
+        same(
+          tabs.find((p) => p.id === r.id),
+          r,
+        ),
+      )
+    )
+      throw Error("changed");
+    return edit(
+      move(
+        base,
+        tabs,
+        rows.map((p) => p.id),
+        id,
+        name,
+      ),
+      base,
+    );
+  }
+  modal(
+    t("Move to mission", "移至任务"),
+    el(
+      "p",
+      "muted",
+      t(
+        "Manual changes lock the destination against automatic regrouping.",
+        "手动更改会锁定目标任务，防止自动重分。",
+      ),
+    ),
+    el(
+      "div",
+      "menu",
+      btn(
+        t("New mission", "新建任务"),
+        "plus",
+        () =>
+          ask(t("New mission", "新建任务"), "", (name) => perform(null, name)),
+        "outline",
+      ),
+      ...reconcile(base, tabs).groups.map((g) =>
+        btn(g.name, "mission", async () => {
+          await perform(g.id);
+          dialog.close();
+        }),
+      ),
+    ),
+  );
+}
+function review(rows, dedupe = false) {
+  const body = el("div", "scroll"),
+    picks = new Set();
+  const groups = dedupe ? copies(rows, current) : [rows];
+  const submit = btn(
+    t("Close selected", "关闭选中项"),
+    "close",
+    async () => {
+      const picked = rows.filter((p) => picks.has(p.id));
+      if (dedupe) {
+        const live = await chrome.tabs.query({});
+        for (const group of groups)
+          if (
+            group.some((p) => picks.has(p.id)) &&
+            !group.some(
+              (p) =>
+                !picks.has(p.id) &&
+                same(
+                  live.find((l) => l.id === p.id),
+                  p,
+                ),
+            )
+          )
+            throw Error("changed");
+      }
+      dialog.close();
+      await removePages(picked);
+    },
+    "primary",
+  );
+  function updateLabel() {
+    submit.disabled = picks.size === 0;
+    submit.lastChild.textContent = t(
+      "Close " + picks.size + " selected",
+      "关闭选中的 " + picks.size + " 项",
+    );
+  }
+  for (const list of groups) {
+    if (dedupe) body.append(el("p", "muted", list[0].url));
+    list.forEach((p, i) => {
+      const blocked = protectedTab(p);
+      const [line, box] = check(
+        el(
+          "span",
+          "",
+          title(p),
+          el(
+            "small",
+            "",
+            " · " +
+              host(p) +
+              " · " +
+              windowName(p.windowId) +
+              (blocked ? t(" · Protected", " · 已保护") : ""),
+          ),
+        ),
+        !blocked && (!dedupe || i !== 0),
+      );
+      box.disabled = blocked;
+      if (box.checked) picks.add(p.id);
+      box.onchange = () => {
+        if (
+          box.checked &&
+          dedupe &&
+          list.every((q) => q.id === p.id || picks.has(q.id))
+        )
+          box.checked = false;
+        box.checked ? picks.add(p.id) : picks.delete(p.id);
+        updateLabel();
+      };
+      body.append(line);
     });
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      if (res.status === 401) return { error: 'auth-failed' };
-      if (res.status === 429) return { error: 'rate-limited' };
-      return { error: 'api-error', detail: errText };
-    }
-
-    const data    = await res.json();
-    const content = data?.choices?.[0]?.message?.content || '';
-    const cleaned = content.replace(/```json|```/g, '').trim();
-    const parsed  = JSON.parse(cleaned);
-
-    if (!parsed.missions || !Array.isArray(parsed.missions)) {
-      return { error: 'bad-response' };
-    }
-
-    await setCachedMissions(fingerprint, parsed.missions);
-    return { missions: parsed.missions, wittyComment: parsed.wittyComment || null };
-
-  } catch (err) {
-    if (err instanceof SyntaxError) return { error: 'bad-json' };
-    return { error: 'network', detail: err.message };
   }
+  updateLabel();
+  modal(
+    dedupe
+      ? t("Keep at least one copy", "每组至少保留一份")
+      : t("Review before closing", "关闭前核对"),
+    el(
+      "p",
+      "muted",
+      t(
+        "Pinned, playing and navigating tabs are protected. Undo reopens URLs only. Unsaved form changes may be lost.",
+        "固定、发声及跳转中的标签受保护。撤销仅重新打开网址，未保存的表单可能丢失。",
+      ),
+    ),
+    body,
+    actions(submit),
+  );
 }
-
-/* ----------------------------------------------------------------
-   AI MISSION STATE
-   In-memory store for current AI missions.
-   Supports partial re-grouping (FIX ③).
-   ---------------------------------------------------------------- */
-
-let aiMissions     = [];      // current mission grouping
-let aiWittyComment = '';
-let aiMode         = false;   // true = showing AI missions, false = domain view
-
-/* ----------------------------------------------------------------
-   UI HELPERS
-   ---------------------------------------------------------------- */
-
-function playCloseSound() {
-  try {
-    const ctx      = new (window.AudioContext || window.webkitAudioContext)();
-    const t        = ctx.currentTime;
-    const duration = 0.25;
-    const buffer   = ctx.createBuffer(1, ctx.sampleRate * duration, ctx.sampleRate);
-    const data     = buffer.getChannelData(0);
-    for (let i = 0; i < data.length; i++) {
-      const pos = i / data.length;
-      const env = pos < 0.1 ? pos / 0.1 : Math.pow(1 - (pos - 0.1) / 0.9, 1.5);
-      data[i] = (Math.random() * 2 - 1) * env;
-    }
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    const filter = ctx.createBiquadFilter();
-    filter.type  = 'bandpass';
-    filter.Q.value = 2.0;
-    filter.frequency.setValueAtTime(4000, t);
-    filter.frequency.exponentialRampToValueAtTime(400, t + duration);
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.15, t);
-    gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
-    source.connect(filter).connect(gain).connect(ctx.destination);
-    source.start(t);
-    setTimeout(() => ctx.close(), 500);
-  } catch {}
-}
-
-function shootConfetti(x, y) {
-  const colors = ['#c8713a','#e8a070','#5a7a62','#8aaa92','#5a6b7a','#8a9baa','#d4b896','#b35a5a'];
-  for (let i = 0; i < 17; i++) {
-    const el     = document.createElement('div');
-    const isCircle = Math.random() > 0.5;
-    const size   = 5 + Math.random() * 6;
-    const color  = colors[Math.floor(Math.random() * colors.length)];
-    el.style.cssText = `position:fixed;left:${x}px;top:${y}px;width:${size}px;height:${size}px;background:${color};border-radius:${isCircle?'50%':'2px'};pointer-events:none;z-index:9999;transform:translate(-50%,-50%);opacity:1;`;
-    document.body.appendChild(el);
-    const angle = Math.random() * Math.PI * 2;
-    const speed = 60 + Math.random() * 120;
-    const vx = Math.cos(angle) * speed;
-    const vy = Math.sin(angle) * speed - 80;
-    const gravity  = 200;
-    const startTime = performance.now();
-    const duration  = 700 + Math.random() * 200;
-    function frame(now) {
-      const elapsed  = (now - startTime) / 1000;
-      const progress = elapsed / (duration / 1000);
-      if (progress >= 1) { el.remove(); return; }
-      const px      = vx * elapsed;
-      const py      = vy * elapsed + 0.5 * gravity * elapsed * elapsed;
-      const opacity = progress < 0.5 ? 1 : 1 - (progress - 0.5) * 2;
-      const rotate  = elapsed * 200 * (isCircle ? 0 : 1);
-      el.style.transform = `translate(calc(-50% + ${px}px), calc(-50% + ${py}px)) rotate(${rotate}deg)`;
-      el.style.opacity   = opacity;
-      requestAnimationFrame(frame);
-    }
-    requestAnimationFrame(frame);
-  }
-}
-
-function animateCardOut(card) {
-  if (!card) return;
-  const rect = card.getBoundingClientRect();
-  shootConfetti(rect.left + rect.width / 2, rect.top + rect.height / 2);
-  card.classList.add('closing');
-  setTimeout(() => { card.remove(); checkAndShowEmptyState(); }, 300);
-}
-
-function showToast(message, type = '') {
-  const toast   = document.getElementById('toast');
-  const toastTx = document.getElementById('toastText');
-  if (!toast || !toastTx) return;
-  toastTx.textContent = message;
-  toast.className = 'toast visible' + (type ? ' toast-' + type : '');
-  clearTimeout(toast._timer);
-  toast._timer = setTimeout(() => toast.classList.remove('visible'), 2800);
-}
-
-function checkAndShowEmptyState() {
-  const missionsEl = document.getElementById('openTabsMissions');
-  if (!missionsEl) return;
-  const remaining = missionsEl.querySelectorAll('.mission-card:not(.closing)').length;
-  if (remaining > 0) return;
-  missionsEl.innerHTML = `
-    <div class="missions-empty-state">
-      <div class="empty-checkmark">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor">
-          <path stroke-linecap="round" stroke-linejoin="round" d="m4.5 12.75 6 6 9-13.5" />
-        </svg>
-      </div>
-      <div class="empty-title">Inbox zero, but for tabs.</div>
-      <div class="empty-subtitle">You're free.</div>
-    </div>`;
-  const countEl = document.getElementById('openTabsSectionCount');
-  if (countEl) countEl.textContent = '0 domains';
-}
-
-function timeAgo(dateStr) {
-  if (!dateStr) return '';
-  const then      = new Date(dateStr);
-  const now       = new Date();
-  const diffMins  = Math.floor((now - then) / 60000);
-  const diffHours = Math.floor((now - then) / 3600000);
-  const diffDays  = Math.floor((now - then) / 86400000);
-  if (diffMins < 1)   return 'just now';
-  if (diffMins < 60)  return diffMins + ' min ago';
-  if (diffHours < 24) return diffHours + ' hr' + (diffHours !== 1 ? 's' : '') + ' ago';
-  if (diffDays === 1) return 'yesterday';
-  return diffDays + ' days ago';
-}
-
-function getGreeting() {
-  const h = new Date().getHours();
-  return h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
-}
-
-function getDateDisplay() {
-  return new Date().toLocaleDateString('en-US', { weekday:'long', year:'numeric', month:'long', day:'numeric' });
-}
-
-
-/* ----------------------------------------------------------------
-   DOMAIN & TITLE CLEANUP HELPERS  (unchanged from v1)
-   ---------------------------------------------------------------- */
-
-const FRIENDLY_DOMAINS = {
-  'github.com':'GitHub','www.github.com':'GitHub','gist.github.com':'GitHub Gist',
-  'youtube.com':'YouTube','www.youtube.com':'YouTube','music.youtube.com':'YouTube Music',
-  'x.com':'X','www.x.com':'X','twitter.com':'X','www.twitter.com':'X',
-  'reddit.com':'Reddit','www.reddit.com':'Reddit','old.reddit.com':'Reddit',
-  'substack.com':'Substack','www.substack.com':'Substack',
-  'medium.com':'Medium','www.medium.com':'Medium',
-  'linkedin.com':'LinkedIn','www.linkedin.com':'LinkedIn',
-  'stackoverflow.com':'Stack Overflow','www.stackoverflow.com':'Stack Overflow',
-  'news.ycombinator.com':'Hacker News',
-  'google.com':'Google','www.google.com':'Google',
-  'mail.google.com':'Gmail','docs.google.com':'Google Docs',
-  'drive.google.com':'Google Drive','calendar.google.com':'Google Calendar',
-  'meet.google.com':'Google Meet','gemini.google.com':'Gemini',
-  'chatgpt.com':'ChatGPT','www.chatgpt.com':'ChatGPT','chat.openai.com':'ChatGPT',
-  'claude.ai':'Claude','www.claude.ai':'Claude','code.claude.com':'Claude Code',
-  'notion.so':'Notion','www.notion.so':'Notion',
-  'figma.com':'Figma','www.figma.com':'Figma',
-  'slack.com':'Slack','app.slack.com':'Slack',
-  'discord.com':'Discord','www.discord.com':'Discord',
-  'wikipedia.org':'Wikipedia','en.wikipedia.org':'Wikipedia',
-  'amazon.com':'Amazon','www.amazon.com':'Amazon',
-  'netflix.com':'Netflix','www.netflix.com':'Netflix',
-  'spotify.com':'Spotify','open.spotify.com':'Spotify',
-  'vercel.com':'Vercel','www.vercel.com':'Vercel',
-  'npmjs.com':'npm','www.npmjs.com':'npm',
-  'developer.mozilla.org':'MDN','arxiv.org':'arXiv','www.arxiv.org':'arXiv',
-  'huggingface.co':'Hugging Face','www.huggingface.co':'Hugging Face',
-  'producthunt.com':'Product Hunt','www.producthunt.com':'Product Hunt',
-  'xiaohongshu.com':'RedNote','www.xiaohongshu.com':'RedNote',
-  'local-files':'Local Files',
-};
-
-function friendlyDomain(hostname) {
-  if (!hostname) return '';
-  if (FRIENDLY_DOMAINS[hostname]) return FRIENDLY_DOMAINS[hostname];
-  if (hostname.endsWith('.substack.com') && hostname !== 'substack.com')
-    return capitalize(hostname.replace('.substack.com', '')) + "'s Substack";
-  if (hostname.endsWith('.github.io'))
-    return capitalize(hostname.replace('.github.io', '')) + ' (GitHub Pages)';
-  let clean = hostname
-    .replace(/^www\./, '')
-    .replace(/\.(com|org|net|io|co|ai|dev|app|so|me|xyz|info|us|uk|co\.uk|co\.jp)$/, '');
-  return clean.split('.').map(capitalize).join(' ');
-}
-
-function capitalize(str) { return str ? str.charAt(0).toUpperCase() + str.slice(1) : ''; }
-
-function stripTitleNoise(title) {
-  if (!title) return '';
-  title = title.replace(/^\(\d+\+?\)\s*/, '');
-  title = title.replace(/\s*\([\d,]+\+?\)\s*/g, ' ');
-  title = title.replace(/\s*[\-\u2010-\u2015]\s*[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g, '');
-  title = title.replace(/[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g, '');
-  title = title.replace(/\s+on X:\s*/, ': ');
-  title = title.replace(/\s*\/\s*X\s*$/, '');
-  return title.trim();
-}
-
-function cleanTitle(title, hostname) {
-  if (!title || !hostname) return title || '';
-  const friendly = friendlyDomain(hostname);
-  const domain   = hostname.replace(/^www\./, '');
-  const seps     = [' - ', ' | ', ' — ', ' · ', ' – '];
-  for (const sep of seps) {
-    const idx = title.lastIndexOf(sep);
-    if (idx === -1) continue;
-    const suffix    = title.slice(idx + sep.length).trim();
-    const suffixLow = suffix.toLowerCase();
-    if (suffixLow === domain.toLowerCase() || suffixLow === friendly.toLowerCase() ||
-        suffixLow === domain.replace(/\.\w+$/, '').toLowerCase() ||
-        domain.toLowerCase().includes(suffixLow) || friendly.toLowerCase().includes(suffixLow)) {
-      const cleaned = title.slice(0, idx).trim();
-      if (cleaned.length >= 5) return cleaned;
-    }
-  }
-  return title;
-}
-
-function smartTitle(title, url) {
-  if (!url) return title || '';
-  let pathname = '', hostname = '';
-  try { const u = new URL(url); pathname = u.pathname; hostname = u.hostname; } catch { return title || ''; }
-  const titleIsUrl = !title || title === url || title.startsWith(hostname) || title.startsWith('http');
-  if ((hostname === 'x.com' || hostname === 'twitter.com' || hostname === 'www.x.com') && pathname.includes('/status/')) {
-    const username = pathname.split('/')[1];
-    if (username) return titleIsUrl ? `Post by @${username}` : title;
-  }
-  if (hostname === 'github.com' || hostname === 'www.github.com') {
-    const parts = pathname.split('/').filter(Boolean);
-    if (parts.length >= 2) {
-      const [owner, repo, ...rest] = parts;
-      if (rest[0] === 'issues' && rest[1]) return `${owner}/${repo} Issue #${rest[1]}`;
-      if (rest[0] === 'pull'   && rest[1]) return `${owner}/${repo} PR #${rest[1]}`;
-      if (rest[0] === 'blob' || rest[0] === 'tree') return `${owner}/${repo} — ${rest.slice(2).join('/')}`;
-      if (titleIsUrl) return `${owner}/${repo}`;
-    }
-  }
-  if ((hostname === 'www.youtube.com' || hostname === 'youtube.com') && pathname === '/watch') {
-    if (titleIsUrl) return 'YouTube Video';
-  }
-  if ((hostname === 'www.reddit.com' || hostname === 'reddit.com' || hostname === 'old.reddit.com') && pathname.includes('/comments/')) {
-    const parts  = pathname.split('/').filter(Boolean);
-    const subIdx = parts.indexOf('r');
-    if (subIdx !== -1 && parts[subIdx + 1]) { if (titleIsUrl) return `r/${parts[subIdx + 1]} post`; }
-  }
-  return title || url;
-}
-
-
-/* ----------------------------------------------------------------
-   SVG ICONS
-   ---------------------------------------------------------------- */
-const ICONS = {
-  tabs:    `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M3 8.25V18a2.25 2.25 0 0 0 2.25 2.25h13.5A2.25 2.25 0 0 0 21 18V8.25m-18 0V6a2.25 2.25 0 0 1 2.25-2.25h13.5A2.25 2.25 0 0 1 21 6v2.25m-18 0h18" /></svg>`,
-  close:   `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" /></svg>`,
-  archive: `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M20.25 7.5l-.625 10.632a2.25 2.25 0 0 1-2.247 2.118H6.622a2.25 2.25 0 0 1-2.247-2.118L3.75 7.5m6 4.125l2.25 2.25m0 0l2.25 2.25M12 13.875l2.25-2.25M12 13.875l-2.25 2.25M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125Z" /></svg>`,
-  focus:   `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="m4.5 19.5 15-15m0 0H8.25m11.25 0v11.25" /></svg>`,
-  ai:      `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.8" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M9.813 15.904 9 18.75l-.813-2.846a4.5 4.5 0 0 0-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 0 0 3.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 0 0 3.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 0 0-3.09 3.09ZM18.259 8.715 18 9.75l-.259-1.035a3.375 3.375 0 0 0-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 0 0 2.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 0 0 2.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 0 0-2.456 2.456Z" /></svg>`,
-  edit:    `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="m16.862 4.487 1.687-1.688a1.875 1.875 0 1 1 2.652 2.652L10.582 16.07a4.5 4.5 0 0 1-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 0 1 1.13-1.897l8.932-8.931Z" /><path stroke-linecap="round" stroke-linejoin="round" d="M19.5 7.125M18 14v4.75A2.25 2.25 0 0 1 15.75 21H5.25A2.25 2.25 0 0 1 3 18.75V8.25A2.25 2.25 0 0 1 5.25 6H10" /></svg>`,
-  refresh: `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" /></svg>`,
-  window:  `<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M3 4.5h14.25M3 9h9.75M3 13.5h5.25m5.25-.75L17.25 9m0 0L21 12.75M17.25 9v12" /></svg>`,
-  settings:`<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.8" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.325.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 0 1 1.37.49l1.296 2.247a1.125 1.125 0 0 1-.26 1.431l-1.003.827c-.293.241-.438.613-.43.992a7.723 7.723 0 0 1 0 .255c-.008.378.137.75.43.991l1.004.827c.424.35.534.955.26 1.43l-1.298 2.247a1.125 1.125 0 0 1-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.47 6.47 0 0 1-.22.128c-.331.183-.581.495-.644.869l-.213 1.281c-.09.543-.56.94-1.11.94h-2.594c-.55 0-1.019-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 0 1-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 0 1-1.369-.49l-1.297-2.247a1.125 1.125 0 0 1 .26-1.431l1.004-.827c.292-.24.437-.613.43-.991a6.932 6.932 0 0 1 0-.255c.007-.38-.138-.751-.43-.992l-1.004-.827a1.125 1.125 0 0 1-.26-1.43l1.297-2.247a1.125 1.125 0 0 1 1.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.086.22-.128.332-.183.582-.495.644-.869l.214-1.28Z" /><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" /></svg>`,
-};
-
-
-/* ----------------------------------------------------------------
-   IN-MEMORY STORE
-   ---------------------------------------------------------------- */
-let domainGroups = [];
-
-
-/* ----------------------------------------------------------------
-   FILTER HELPERS
-   ---------------------------------------------------------------- */
-
-function getRealTabs() {
-  return openTabs.filter(t => {
-    const url = t.url || '';
-    return !url.startsWith('chrome://') && !url.startsWith('chrome-extension://') &&
-           !url.startsWith('about:') && !url.startsWith('edge://') && !url.startsWith('brave://');
+async function removePages(rows) {
+  const { closed, skipped } = await closeExact(rows);
+  selected.clear();
+  picking = false;
+  const pages = closed.map(snapshot);
+  const undo = btn(t("Reopen", "重新打开"), "undo", async () => {
+    const result = await restore(pages, current, chrome, true);
+    toast(
+      t("Reopened ", "已重新打开 ") +
+        result.opened +
+        (result.failed.length ? t(" · Some failed", " · 部分失败") : ""),
+    );
+    await load();
   });
+  toast(
+    t("Closed ", "已关闭 ") +
+      closed.length +
+      (skipped.length ? t(" · Skipped ", " · 跳过 ") + skipped.length : ""),
+    pages.length ? undo : null,
+  );
+  await load();
 }
-
-function checkTabOutDupes() {
-  const tabOutTabs = openTabs.filter(t => t.isTabOut);
-  const banner     = document.getElementById('tabOutDupeBanner');
-  const countEl    = document.getElementById('tabOutDupeCount');
-  if (!banner) return;
-  if (tabOutTabs.length > 1) {
-    if (countEl) countEl.textContent = tabOutTabs.length;
-    banner.style.display = 'flex';
-  } else {
-    banner.style.display = 'none';
+function saveSpace(rows, name = "") {
+  if (!rows.length) {
+    toast(t("Open a page first", "请先打开网页"));
+    return;
   }
+  const base = spaces;
+  const label = input(name || new Date().toLocaleDateString()),
+    note = input("", "textarea");
+  label.maxLength = 80;
+  note.maxLength = 1000;
+  const [line, close] = check(
+    t("Review tabs for closing after saving", "保存后核对要关闭的标签"),
+  );
+  modal(
+    t("Save workspace", "保存工作集"),
+    el(
+      "p",
+      "muted",
+      count(rows.length, "tab", "个标签") +
+        " · " +
+        t("Stored on this device", "只保存在本机"),
+    ),
+    field(t("Name", "名称"), label),
+    field(t("Notes", "备注"), note),
+    line,
+    actions(
+      btn(
+        t("Save workspace", "保存工作集"),
+        "spaces",
+        async () => {
+          if (!label.value.trim()) return label.focus();
+          const space = {
+            id: uid(),
+            name: label.value.trim(),
+            note: note.value,
+            pages: rows.map(snapshot),
+            createdAt: Date.now(),
+          };
+          await update("spaces", base, [space, ...base]);
+          if (close.checked) review(rows);
+          else {
+            dialog.close();
+            navigate("spaces");
+          }
+        },
+        "primary",
+      ),
+    ),
+  );
 }
-
-
-/* ----------------------------------------------------------------
-   OVERFLOW CHIPS
-   ---------------------------------------------------------------- */
-
-function buildOverflowChips(hiddenTabs, urlCounts = {}) {
-  const hiddenChips = hiddenTabs.map(tab => buildChipHtml(tab, urlCounts)).join('');
-  return `
-    <div class="page-chips-overflow" style="display:none">${hiddenChips}</div>
-    <div class="page-chip page-chip-overflow clickable" data-action="expand-chips">
-      <span class="chip-text">+${hiddenTabs.length} more</span>
-    </div>`;
+function spaceCard(s) {
+  const base = spaces;
+  const header = el(
+    "div",
+    "group-head",
+    el("span", "tile", icon("spaces")),
+    el(
+      "div",
+      "",
+      el("h3", "", s.name),
+      el(
+        "small",
+        "",
+        count(s.pages.length, "tab", "个标签") +
+          " · " +
+          new Date(s.createdAt).toLocaleDateString(),
+      ),
+    ),
+    ib(
+      t("Workspace actions", "工作集操作"),
+      "more",
+      () =>
+        modal(
+          s.name,
+          el(
+            "div",
+            "menu",
+            btn(t("Rename", "重命名"), "edit", () =>
+              ask(t("Rename", "重命名"), s.name, (name) =>
+                update(
+                  "spaces",
+                  base,
+                  base.map((x) => (x.id === s.id ? { ...x, name } : x)),
+                ),
+              ),
+            ),
+            btn(
+              t("Delete workspace", "删除工作集"),
+              "trash",
+              () =>
+                confirmBox(t("Delete workspace?", "删除工作集？"), s.name, () =>
+                  update(
+                    "spaces",
+                    base,
+                    base.filter((x) => x.id !== s.id),
+                  ),
+                ),
+              "danger",
+            ),
+          ),
+        ),
+      "push",
+    ),
+  );
+  const left = missing(s.pages, tabs);
+  return el(
+    "section",
+    "card",
+    header,
+    s.note ? el("p", "note muted", s.note) : null,
+    ...s.pages.slice(0, 3).map((p) =>
+      el(
+        "div",
+        "row",
+        tile(host(p)),
+        btn(title(p), null, () => openLink(p.url), "jump"),
+      ),
+    ),
+    el(
+      "div",
+      "foot",
+      btn(t("All pages", "全部页面"), "list", () =>
+        modal(
+          s.name,
+          el(
+            "div",
+            "menu scroll",
+            ...s.pages.map((p) =>
+              btn(title(p), "arrow", () => openLink(p.url)),
+            ),
+          ),
+        ),
+      ),
+      btn(
+        left.length
+          ? t("Resume · " + left.length, "恢复 · " + left.length)
+          : t("All open", "已全部打开"),
+        "arrow",
+        () =>
+          left.length
+            ? confirmBox(
+                s.name,
+                t(
+                  "Reopen " +
+                    left.length +
+                    " missing URLs. Additional windows will be created for separate groups.",
+                  "仅补开 " +
+                    left.length +
+                    " 个缺失网址，按原窗口分配到当前窗口和新窗口。",
+                ),
+                async () => {
+                  const result = await restore(s.pages, current);
+                  toast(
+                    t("Opened ", "已打开 ") +
+                      result.opened +
+                      (result.failed.length
+                        ? t(" · Some failed", " · 部分失败")
+                        : ""),
+                  );
+                },
+                t("Resume", "恢复"),
+              )
+            : openLink(s.pages[0].url),
+        "subtle",
+      ),
+    ),
+  );
 }
-
-function buildChipHtml(tab, urlCounts = {}, groupDomain = '') {
-  let label    = cleanTitle(smartTitle(stripTitleNoise(tab.title || ''), tab.url), groupDomain);
-  try {
-    const parsed = new URL(tab.url);
-    if (parsed.hostname === 'localhost' && parsed.port) label = `${parsed.port} ${label}`;
-  } catch {}
-  const count     = urlCounts[tab.url] || 1;
-  const dupeTag   = count > 1 ? ` <span class="chip-dupe-badge">(${count}x)</span>` : '';
-  const chipClass = count > 1 ? ' chip-has-dupes' : '';
-  const safeUrl   = (tab.url || '').replace(/"/g, '&quot;');
-  const safeTitle = label.replace(/"/g, '&quot;');
-  let domain = '';
-  try { domain = new URL(tab.url).hostname; } catch {}
-  const faviconUrl = domain ? `https://www.google.com/s2/favicons?domain=${domain}&sz=16` : '';
-  return `<div class="page-chip clickable${chipClass}" data-action="focus-tab" data-tab-url="${safeUrl}" title="${safeTitle}" draggable="true" data-tab-title="${safeTitle}">
-    ${faviconUrl ? `<img class="chip-favicon" src="${faviconUrl}" alt="" onerror="this.style.display='none'">` : ''}
-    <span class="chip-text">${label}</span>${dupeTag}
-    <div class="chip-actions">
-      <button class="chip-action chip-save" data-action="defer-single-tab" data-tab-url="${safeUrl}" data-tab-title="${safeTitle}" title="Save for later">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M17.593 3.322c1.1.128 1.907 1.077 1.907 2.185V21L12 17.25 4.5 21V5.507c0-1.108.806-2.057 1.907-2.185a48.507 48.507 0 0 1 11.186 0Z" /></svg>
-      </button>
-      <button class="chip-action chip-close" data-action="close-single-tab" data-tab-url="${safeUrl}" title="Close this tab">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" /></svg>
-      </button>
-    </div>
-  </div>`;
-}
-
-
-/* ----------------------------------------------------------------
-   DOMAIN CARD RENDERER  (FIX ⑤: window badge added)
-   ---------------------------------------------------------------- */
-
-function renderDomainCard(group) {
-  const tabs      = group.tabs || [];
-  const tabCount  = tabs.length;
-  const isLanding = group.domain === '__landing-pages__';
-  const stableId  = 'domain-' + group.domain.replace(/[^a-z0-9]/g, '-');
-
-  // Count duplicates
-  const urlCounts   = {};
-  for (const tab of tabs) urlCounts[tab.url] = (urlCounts[tab.url] || 0) + 1;
-  const dupeUrls    = Object.entries(urlCounts).filter(([, c]) => c > 1);
-  const hasDupes    = dupeUrls.length > 0;
-  const totalExtras = dupeUrls.reduce((s, [, c]) => s + c - 1, 0);
-
-  // FIX ⑤: Count distinct windows
-  const windowIds     = [...new Set(tabs.map(t => t.windowId))];
-  const multiWindow   = windowIds.length > 1;
-  const windowBadge   = multiWindow
-    ? `<span class="open-tabs-badge window-badge" title="Tabs spread across ${windowIds.length} windows">
-        ${ICONS.window} ${windowIds.length} windows
-      </span>`
-    : '';
-
-  const tabBadge = `<span class="open-tabs-badge">
-    ${ICONS.tabs} ${tabCount} tab${tabCount !== 1 ? 's' : ''} open
-  </span>`;
-
-  const dupeBadge = hasDupes
-    ? `<span class="open-tabs-badge" style="color:var(--accent-amber);background:rgba(200,113,58,0.08);">
-        ${totalExtras} duplicate${totalExtras !== 1 ? 's' : ''}
-      </span>`
-    : '';
-
-  // Deduplicate for display
-  const seen      = new Set();
-  const uniqueTabs = [];
-  for (const tab of tabs) { if (!seen.has(tab.url)) { seen.add(tab.url); uniqueTabs.push(tab); } }
-
-  const visibleTabs = uniqueTabs.slice(0, 8);
-  const extraCount  = uniqueTabs.length - visibleTabs.length;
-
-  const pageChips = visibleTabs.map(tab => buildChipHtml(tab, urlCounts, group.domain)).join('')
-    + (extraCount > 0 ? buildOverflowChips(uniqueTabs.slice(8), urlCounts) : '');
-
-  let actionsHtml = `
-    <button class="action-btn close-tabs" data-action="close-domain-tabs" data-domain-id="${stableId}">
-      ${ICONS.close} Close all ${tabCount} tab${tabCount !== 1 ? 's' : ''}
-    </button>`;
-
-  if (hasDupes) {
-    const dupeUrlsEncoded = dupeUrls.map(([url]) => encodeURIComponent(url)).join(',');
-    actionsHtml += `
-      <button class="action-btn" data-action="dedup-keep-one" data-dupe-urls="${dupeUrlsEncoded}">
-        Close ${totalExtras} duplicate${totalExtras !== 1 ? 's' : ''}
-      </button>`;
+async function settings() {
+  const { credential } = await session.get("credential");
+  const language = select(
+    "Language",
+    [
+      ["en", "English"],
+      ["zh", "简体中文"],
+    ],
+    lang(),
+  );
+  const appearance = select(
+    "Theme",
+    [
+      ["system", t("System", "跟随系统")],
+      ["light", t("Light", "浅色")],
+      ["dark", t("Dark", "深色")],
+    ],
+    prefs.theme || "system",
+  );
+  const [line, enable] = check(
+    t("Sync my reading list via Chrome", "通过 Chrome 同步稍后阅读"),
+    !!prefs.sync,
+  );
+  const rules = input(
+    prefs.localRules || "",
+    "textarea",
+    "github.com/team => Project\ntitle:research => Research",
+  );
+  const matchCount = el("small");
+  rules.oninput = () => {
+    try {
+      const r = parseRules(rules.value);
+      matchCount.textContent = count(
+        tabs.filter((p) => ruleFor(p, r)).length,
+        "match",
+        "个标签匹配",
+      );
+    } catch {
+      matchCount.textContent = t("Check rule syntax", "规则格式有误");
+    }
+  };
+  rules.oninput();
+  const base = input(prefs.base || "", "url", "https://api.openai.com/v1");
+  const model = input(prefs.model || "", "text", t("Model ID", "模型 ID"));
+  const provider = select(
+    t("Provider", "服务商"),
+    [
+      ["", t("Custom / disabled", "自定义或不启用")],
+      ...Object.keys(presets).map((k) => [k, k]),
+    ],
+    prefs.provider || "",
+    (v) => {
+      const [url, m] = presets[v] || ["", ""];
+      base.value = url;
+      model.value = m;
+      resetKey();
+    },
+  );
+  const secret = input(
+    "",
+    "password",
+    credential
+      ? t("Saved for this session", "本次会话已保存")
+      : t("Optional for local models", "本地模型可留空"),
+  );
+  let keep = true;
+  function resetKey() {
+    keep = false;
+    secret.value = "";
+    secret.placeholder = t("Enter a new key if needed", "需要时请输入新密钥");
   }
-
-  // Window breakdown hint for multi-window groups
-  if (multiWindow) {
-    actionsHtml += `
-      <button class="action-btn" data-action="show-window-breakdown" data-domain-id="${stableId}" title="Show which tabs are in which window">
-        ${ICONS.window} By window
-      </button>`;
-  }
-
-  return `
-    <div class="mission-card domain-card ${hasDupes ? 'has-amber-bar' : 'has-neutral-bar'}" data-domain-id="${stableId}" data-mission-name="${group.label || friendlyDomain(group.domain)}">
-      <div class="status-bar"></div>
-      <div class="mission-content">
-        <div class="mission-top">
-          <span class="mission-name">${isLanding ? 'Homepages' : (group.label || friendlyDomain(group.domain))}</span>
-          ${tabBadge}${dupeBadge}${windowBadge}
-        </div>
-        <div class="mission-pages">${pageChips}</div>
-        <div class="actions">${actionsHtml}</div>
-      </div>
-      <div class="mission-meta">
-        <div class="mission-page-count">${tabCount}</div>
-        <div class="mission-page-label">tabs</div>
-      </div>
-    </div>`;
+  base.oninput = resetKey;
+  const rulesAI = input(prefs.rules || "", "textarea"),
+    exclude = input(
+      prefs.exclude || "",
+      "textarea",
+      "example.com, company.org",
+    );
+  rulesAI.maxLength = 1000;
+  const save = btn(
+    t("Save settings", "保存设置"),
+    "check",
+    async () => {
+      parseRules(rules.value);
+      const raw = base.value.trim(),
+        url = raw ? endpoint(raw) : "";
+      if (raw && !model.value.trim()) return model.focus();
+      const key =
+        secret.value.trim() ||
+        (keep && credential?.url === url ? credential.key : "");
+      if (key && url) await session.set({ credential: { url, key } });
+      else await session.remove("credential");
+      const next = {
+        ...prefs,
+        lang: language.value,
+        theme: appearance.value,
+        sync: enable.checked,
+        localRules: rules.value,
+        provider: provider.value,
+        base: raw,
+        model: model.value.trim(),
+        exclude: exclude.value,
+        rules: rulesAI.value,
+      };
+      if (activeJob) activeJob.abort();
+      await local.set({ prefs: next });
+      dialog.close();
+      await load();
+      const failed = enable.checked ? await syncLibrary() : 0;
+      toast(
+        failed
+          ? t(
+              "Some pages are local only. Retry sync in Settings.",
+              "部分条目仅存本机，请在设置中重试同步。",
+            )
+          : t("Settings saved", "设置已保存"),
+      );
+    },
+    "primary",
+  );
+  const details = el(
+    "details",
+    "",
+    el("summary", "", t("Data & privacy", "数据与隐私")),
+    el(
+      "p",
+      "muted",
+      t(
+        "Exports contain your saved URLs. Keys are excluded. Turning sync off stops new uploads but does not erase existing synced copies.",
+        "导出文件包含保存的网址，不含密钥。关闭同步只停止新的上传，不删除已有同步副本。",
+      ),
+    ),
+    el(
+      "div",
+      "menu",
+      btn(t("Export local backup", "导出本地备份"), "archive", backup),
+      btn(
+        t("Import reading list and workspaces", "导入稍后阅读和工作集"),
+        "plus",
+        importData,
+      ),
+      btn(
+        t("Retry reading-list sync", "重试同步稍后阅读"),
+        "undo",
+        async () => {
+          if (!prefs.sync) throw Error("permission");
+          const failed = await syncLibrary();
+          $("issue").textContent =
+            t("Unsynced pages: ", "未同步条目数 ") + failed;
+        },
+      ),
+      btn(t("Clear session key", "清除会话密钥"), "lock", async () => {
+        await session.remove("credential");
+        resetKey();
+        $("issue").textContent = t("Key removed", "密钥已清除");
+      }),
+      btn(
+        t("Revoke optional site access", "撤销已授权网站权限"),
+        "lock",
+        async () => {
+          const { origins } = await chrome.permissions.getAll();
+          if (origins.length) await chrome.permissions.remove({ origins });
+          $("issue").textContent = t("Site access removed", "已撤销网站权限");
+        },
+      ),
+      btn(
+        t("Clear local mission assignments", "清除本地任务分组"),
+        "trash",
+        () =>
+          confirmBox(
+            t("Clear missions?", "清除任务？"),
+            t(
+              "This includes manual edits. Saved workspaces are kept.",
+              "会清除手动分组，保留已保存的工作集。",
+            ),
+            () => local.remove("records"),
+          ),
+        "danger",
+      ),
+      btn(
+        t("Remove old 2.0 sync data", "删除 2.0 旧同步数据"),
+        "trash",
+        clearLegacy,
+        "danger",
+      ),
+    ),
+  );
+  modal(
+    t("Settings", "设置"),
+    field("Language / 语言", language),
+    field(t("Appearance", "外观"), appearance),
+    line,
+    el(
+      "small",
+      "",
+      t(
+        "Includes saved titles, full URLs and reading status. Local by default.",
+        "包含收藏标题、完整网址和阅读状态，默认仅保存在本机。",
+      ),
+    ),
+    prefs.legacy
+      ? el(
+          "div",
+          "banner warn",
+          t(
+            "2.0 sync data may include a key. After upgrading other devices, remove it in Data & privacy.",
+            "旧同步数据可能含密钥。其他设备升级后请在「数据与隐私」中删除。",
+          ),
+        )
+      : null,
+    el("hr"),
+    el("h3", "", t("Local grouping rules", "本地分组规则")),
+    field(
+      t(
+        "Domain, path prefix or title → mission",
+        "域名、路径前缀或标题 → 任务",
+      ),
+      rules,
+      t(
+        "One pattern => name per line. First match wins.",
+        "每行 匹配条件 => 任务名，首条匹配优先。",
+      ),
+    ),
+    matchCount,
+    el("hr"),
+    el("h3", "", t("Optional AI", "可选 AI")),
+    field(t("Provider", "服务商"), provider),
+    field(t("API base or chat endpoint", "API 根地址或完整接口"), base),
+    field(t("Model", "模型"), model),
+    field(
+      "API Key",
+      secret,
+      t(
+        "Session only. Changing the endpoint clears the key on save.",
+        "仅限本次浏览器会话，修改地址保存后会清除旧密钥。",
+      ),
+    ),
+    field(t("Never send these domains", "排除这些域名"), exclude),
+    field(
+      t("Preferences sent with AI requests", "随 AI 请求发送的偏好"),
+      rulesAI,
+    ),
+    btn(
+      t("Test with a sample", "用示例测试连接"),
+      "ai",
+      async () => {
+        const url = endpoint(base.value.trim());
+        const key =
+          secret.value.trim() ||
+          (keep && credential?.url === url ? credential.key : "");
+        await permit(url);
+        await request(
+          { base: url, model: model.value.trim(), lang: language.value },
+          key,
+          [{ id: 0, site: "example.org", title: "Example" }],
+          new AbortController().signal,
+        );
+        $("issue").textContent = t("Connection successful", "连接成功");
+      },
+      "outline",
+    ),
+    el("hr"),
+    details,
+    actions(save),
+  );
 }
-
-
-/* ----------------------------------------------------------------
-   AI MISSION CARD RENDERER (FIX ③: rename + re-group buttons)
-   ---------------------------------------------------------------- */
-
-function renderAIMissionCard(mission, missionIndex) {
-  const tabs      = mission.tabs || [];
-  const tabCount  = tabs.length;
-  const stableId  = `ai-mission-${missionIndex}`;
-  const emoji     = mission.emoji || '📌';
-
-  // Window badge for AI missions too (FIX ⑤)
-  const windowIds   = [...new Set(tabs.map(t => t.windowId).filter(Boolean))];
-  const multiWindow = windowIds.length > 1;
-  const windowBadge = multiWindow
-    ? `<span class="open-tabs-badge window-badge">${ICONS.window} ${windowIds.length} windows</span>`
-    : '';
-
-  const tabBadge = `<span class="open-tabs-badge">${ICONS.tabs} ${tabCount} tab${tabCount !== 1 ? 's' : ''} open</span>`;
-
-  const urlCounts = {};
-  for (const tab of tabs) urlCounts[tab.url] = (urlCounts[tab.url] || 0) + 1;
-  const uniqueTabs  = [...new Map(tabs.map(t => [t.url, t])).values()];
-  const visibleTabs = uniqueTabs.slice(0, 8);
-  const extraCount  = uniqueTabs.length - visibleTabs.length;
-
-  const pageChips = visibleTabs.map(tab => buildChipHtml(tab, urlCounts)).join('')
-    + (extraCount > 0 ? buildOverflowChips(uniqueTabs.slice(8), urlCounts) : '');
-
-  return `
-    <div class="mission-card ai-mission-card has-ai-bar" data-domain-id="${stableId}" data-mission-index="${missionIndex}" data-mission-name="${mission.name}">
-      <div class="status-bar"></div>
-      <div class="mission-content">
-        <div class="mission-top">
-          <span class="mission-name ai-mission-name">
-            <span class="mission-emoji">${emoji}</span>
-            <span class="mission-label" data-mission-index="${missionIndex}">${mission.name}</span>
-            <button class="icon-btn rename-btn" data-action="rename-mission" data-mission-index="${missionIndex}" title="Rename this mission">
-              ${ICONS.edit}
-            </button>
-          </span>
-          ${tabBadge}${windowBadge}
-        </div>
-        <div class="mission-pages" id="${stableId}-pages">${pageChips}</div>
-        <div class="actions">
-          <button class="action-btn close-tabs" data-action="close-ai-mission" data-mission-index="${missionIndex}">
-            ${ICONS.close} Close all ${tabCount} tab${tabCount !== 1 ? 's' : ''}
-          </button>
-          <button class="action-btn" data-action="regroup-mission" data-mission-index="${missionIndex}" title="Ask AI to re-split this mission">
-            ${ICONS.refresh} Re-group
-          </button>
-        </div>
-      </div>
-      <div class="mission-meta">
-        <div class="mission-page-count">${tabCount}</div>
-        <div class="mission-page-label">tabs</div>
-      </div>
-    </div>`;
+function clearLegacy() {
+  confirmBox(
+    t("Remove 2.0 sync data?", "删除 2.0 同步数据？"),
+    t(
+      "Deletes the old key, settings, rules and saved list from Chrome Sync on all devices. Upgrade each device and export a backup first.",
+      "将从所有同步设备删除旧密钥、设置、规则和收藏列表。请先升级其他设备并备份。",
+    ),
+    async () => {
+      await sync.remove(["aiConfig", "customRules", "deferred"]);
+      await local.set({ prefs: { ...prefs, legacy: false } });
+    },
+  );
 }
-
-
-/* ----------------------------------------------------------------
-   AI SETTINGS PANEL
-   ---------------------------------------------------------------- */
-
-async function renderAISettingsPanel() {
-  const config      = await getAIConfig() || {};
-  const customRules = await getCustomRules();
-  const panel       = document.getElementById('aiSettingsPanel');
-  if (!panel) return;
-
-  panel.innerHTML = `
-    <div class="ai-settings-inner">
-      <div class="ai-settings-title">${ICONS.settings} AI Settings</div>
-
-      <!-- FIX ④: Honest privacy statement -->
-      <div class="ai-privacy-notice">
-        <strong>Privacy:</strong> When you click "Organize with AI", your open tab titles and URLs
-        are sent to your configured LLM provider. Nothing is stored on any server — only your browser
-        and the LLM you choose see this data. Use a local model (e.g. Ollama) for 100% offline operation.
-      </div>
-
-      <div class="settings-row">
-        <label>Provider base URL</label>
-        <input id="aiBaseUrl" type="text" placeholder="https://api.openai.com" value="${config.baseUrl || ''}" />
-        <div class="settings-hint">OpenAI, DeepSeek, Anthropic, OpenRouter, Ollama — any OpenAI-compatible API</div>
-      </div>
-      <div class="settings-row">
-        <label>API Key</label>
-        <input id="aiApiKey" type="password" placeholder="sk-..." value="${config.apiKey || ''}" />
-        <div class="settings-hint">Stored in chrome.storage.sync — syncs across your devices automatically.</div>
-      </div>
-      <div class="settings-row">
-        <label>Model</label>
-        <input id="aiModel" type="text" placeholder="gpt-4o-mini" value="${config.model || ''}" />
-        <div class="settings-hint">Cheap fast models work great: gpt-4o-mini, deepseek-chat, gemini-flash</div>
-      </div>
-      <div class="settings-row">
-        <label>Custom grouping rules</label>
-        <textarea id="aiCustomRules" rows="3" placeholder='e.g. "Treat all social media as one mission called Doom Scrolling. Group GitHub tabs by repository."'>${customRules}</textarea>
-      </div>
-      <div class="settings-actions">
-        <button class="action-btn action-btn-primary" data-action="save-ai-settings">Save settings</button>
-        <button class="action-btn" data-action="close-ai-settings">Cancel</button>
-      </div>
-    </div>`;
+function backup() {
+  const blob = new Blob(
+    [JSON.stringify({ schema: 3, spaces, saved }, null, 2)],
+    { type: "application/json" },
+  );
+  const a = el("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "tabflow-backup.json";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
-
-
-/* ----------------------------------------------------------------
-   WINDOW BREAKDOWN MODAL (FIX ⑤)
-   Shows a breakdown of tabs per window for a given domain group.
-   ---------------------------------------------------------------- */
-
-function showWindowBreakdown(group) {
-  const byWindow = {};
-  for (const tab of (group.tabs || [])) {
-    const wid = tab.windowId || 'unknown';
-    if (!byWindow[wid]) byWindow[wid] = [];
-    byWindow[wid].push(tab);
-  }
-
-  const windowCount = Object.keys(byWindow).length;
-  const rows = Object.entries(byWindow).map(([wid, tabs], i) => {
-    const chips = tabs.map(t => {
-      const label = cleanTitle(smartTitle(stripTitleNoise(t.title || ''), t.url), group.domain);
-      return `<div class="window-tab-item">${label}</div>`;
-    }).join('');
-    return `<div class="window-group"><div class="window-group-label">Window ${i + 1} — ${tabs.length} tab${tabs.length !== 1 ? 's' : ''}</div>${chips}</div>`;
-  }).join('');
-
-  showModal(
-    `${friendlyDomain(group.domain)} across ${windowCount} windows`,
-    rows
+function importData() {
+  const picker = input("", "file");
+  picker.accept = ".json";
+  modal(
+    t("Import backup", "导入备份"),
+    field(t("TabFlow JSON file", "TabFlow JSON 文件"), picker),
+    el(
+      "p",
+      "muted",
+      t(
+        "Adds missing records only. Imported links remain local unless sync is enabled.",
+        "仅补充缺少的记录。已开启同步时收藏链接也会同步。",
+      ),
+    ),
+    actions(
+      btn(
+        t("Import", "导入"),
+        "plus",
+        async () => {
+          const f = picker.files[0];
+          if (!f || f.size > 5000000) throw Error("invalid");
+          const data = JSON.parse(await f.text());
+          if (
+            data.schema !== 3 ||
+            !Array.isArray(data.saved) ||
+            !data.saved.every(isItem) ||
+            !Array.isArray(data.spaces) ||
+            !data.spaces.every(
+              (s) =>
+                typeof s.name === "string" &&
+                typeof s.id === "string" &&
+                Array.isArray(s.pages) &&
+                s.pages.length &&
+                s.pages.every((p) => web(p.url) && typeof p.title === "string"),
+            )
+          )
+            throw Error("invalid");
+          await update("spaces", spaces, [
+            ...spaces,
+            ...data.spaces.filter((s) => !spaces.some((x) => x.id === s.id)),
+          ]);
+          for (const row of data.saved)
+            if (!saved.some((r) => r.id === row.id))
+              await writeItem(row, prefs.sync);
+          dialog.close();
+          await load();
+        },
+        "primary",
+      ),
+    ),
+  );
+}
+async function permit(url) {
+  const { protocol, hostname } = new URL(url);
+  if (
+    !(await chrome.permissions.request({
+      origins: [protocol + "//" + hostname + "/*"],
+    }))
+  )
+    throw Error("permission");
+}
+function organizer(single = null) {
+  if (activeJob) return;
+  const base = records,
+    config = { ...prefs, lang: lang() };
+  const force = check(t("Rebuild unlocked missions", "重新整理未锁定任务"));
+  const preview = el("div"),
+    menu = el("div", "actions");
+  const compute = () => {
+    const { fixed, pending } = single
+      ? { fixed: base.filter((g) => g.id !== single.id), pending: single.tabs }
+      : plan(base, tabs, parseRules(config.localRules), force[1].checked);
+    const allowed = pending.filter((p) => !excluded(p, config.exclude));
+    const selectedTabs = new Set(allowed);
+    const text = el("div", "scroll");
+    function data() {
+      const list = [...selectedTabs];
+      const info = payload(list);
+      return { list, info };
+    }
+    const opts = allowed.map((p) => {
+      const item = payload([p])[0];
+      const [line, box] = check(item.site + " · " + item.title, true);
+      box.onchange = () => {
+        box.checked ? selectedTabs.add(p) : selectedTabs.delete(p);
+        go.disabled = !selectedTabs.size;
+      };
+      return line;
+    });
+    text.append(...opts);
+    const go = btn(
+      t("Send & organize", "发送并整理"),
+      "ai",
+      async () => {
+        const url = endpoint(config.base);
+        const { list } = data();
+        await permit(url);
+        const { credential } = await session.get("credential");
+        const key = credential?.url === url ? credential.key : "";
+        if (!list.length || activeJob) return;
+        const controller = new AbortController();
+        activeJob = controller;
+        dialog.close();
+        render();
+        try {
+          const result = await organize(
+            list,
+            config,
+            key,
+            controller.signal,
+            !!single,
+          );
+          const live = await chrome.tabs.query({});
+          if (
+            controller.signal.aborted ||
+            !list.every((s) =>
+              same(
+                live.find((t) => t.id === s.id),
+                s,
+              ),
+            ) ||
+            JSON.stringify({ ...prefs, lang: lang() }) !==
+              JSON.stringify(config)
+          )
+            throw Error("changed");
+          await edit(
+            [...fixed, ...result.groups.map((g) => mission(g.name, g.tabs))],
+            base,
+          );
+          if (result.repaired)
+            toast(
+              t(
+                "Invalid entries ignored. Review unassigned tabs.",
+                "已略过异常条目，请检查待整理标签。",
+              ),
+            );
+        } finally {
+          activeJob = null;
+          render();
+        }
+      },
+      "primary",
+    );
+    go.disabled = !allowed.length;
+    preview.replaceChildren(
+      el(
+        "p",
+        "",
+        t(
+          fixed.length +
+            " existing or rule-based groups · " +
+            pending.length +
+            " remaining",
+          fixed.length + " 个保留或规则分组 · " + pending.length + " 个待整理",
+        ),
+      ),
+    );
+    if (config.base && allowed.length)
+      preview.append(
+        el(
+          "p",
+          "muted",
+          t(
+            "Only checked titles, domains, temporary numbers and AI preferences go to ",
+            "仅将勾选的标题、域名、临时编号及偏好发送到 ",
+          ) +
+            endpoint(config.base) +
+            " · " +
+            config.model,
+        ),
+        el(
+          "p",
+          "muted",
+          t(
+            "Titles can contain sensitive details. Provider retention policies apply.",
+            "标题可能含敏感信息，留存规则由服务商决定。",
+          ),
+        ),
+        config.rules ? el("p", "muted", config.rules.slice(0, 1000)) : "",
+        text,
+      );
+    else
+      preview.append(
+        el(
+          "p",
+          "muted",
+          !config.base
+            ? t(
+                "AI is optional. Configure a provider or organize locally.",
+                "AI 为可选项，可配置服务商或在本地整理。",
+              )
+            : t(
+                "No eligible pages to send. Existing assignments are reused.",
+                "没有可发送的页面，将沿用已有分组。",
+              ),
+        ),
+      );
+    if (pending.length > allowed.length)
+      preview.append(
+        el(
+          "small",
+          "",
+          t("Excluded from AI: ", "AI 已排除 ") +
+            (pending.length - allowed.length),
+        ),
+      );
+    menu.replaceChildren(
+      btn(t("AI settings", "AI 设置"), "settings", settings),
+    );
+    if (!single)
+      menu.append(
+        btn(
+          t("Use local groups", "仅用本地分组"),
+          "mission",
+          async () => {
+            const rest = [...bucket(pending, host)].map(([h, list]) =>
+              mission(h, list),
+            );
+            await edit([...fixed, ...rest], base);
+            dialog.close();
+          },
+          "outline",
+        ),
+      );
+    if (config.base && allowed.length) menu.append(go);
+  };
+  force[1].onchange = compute;
+  compute();
+  modal(
+    single ? t("Re-group mission", "重新分组") : t("Organize tabs", "整理标签"),
+    single ? el("p", "", single.name) : force[0],
+    preview,
+    menu,
   );
 }
 
-function showModal(title, bodyHtml) {
-  let overlay = document.getElementById('tabOutModal');
-  if (!overlay) {
-    overlay = document.createElement('div');
-    overlay.id = 'tabOutModal';
-    overlay.className = 'modal-overlay';
-    document.body.appendChild(overlay);
-  }
-  overlay.innerHTML = `
-    <div class="modal-box">
-      <div class="modal-header">
-        <span class="modal-title">${title}</span>
-        <button class="modal-close" data-action="close-modal">${ICONS.close}</button>
-      </div>
-      <div class="modal-body">${bodyHtml}</div>
-    </div>`;
-  overlay.style.display = 'flex';
-}
-
-function closeModal() {
-  const overlay = document.getElementById('tabOutModal');
-  if (overlay) overlay.style.display = 'none';
-}
-
-
-/* ----------------------------------------------------------------
-   SAVED FOR LATER — Render Checklist Column
-   ---------------------------------------------------------------- */
-
-async function renderDeferredColumn() {
-  const column         = document.getElementById('deferredColumn');
-  const list           = document.getElementById('deferredList');
-  const empty          = document.getElementById('deferredEmpty');
-  const countEl        = document.getElementById('deferredCount');
-  const archiveEl      = document.getElementById('deferredArchive');
-  const archiveCountEl = document.getElementById('archiveCount');
-  const archiveList    = document.getElementById('archiveList');
-  if (!column) return;
-
-  try {
-    const { active, archived } = await getSavedTabs();
-    if (active.length === 0 && archived.length === 0) { column.style.display = 'none'; return; }
-    column.style.display = 'block';
-    if (active.length > 0) {
-      countEl.textContent = `${active.length} item${active.length !== 1 ? 's' : ''}`;
-      list.innerHTML = active.map(renderDeferredItem).join('');
-      list.style.display = 'block';
-      empty.style.display = 'none';
-    } else {
-      list.style.display = 'none';
-      countEl.textContent = '';
-      empty.style.display = 'block';
+async function start() {
+  await migrate();
+  if ((await local.get("prefs")).prefs?.sync) await syncLibrary();
+  $("finder").prepend(icon("search"));
+  $("search").oninput = (e) => {
+    query = e.target.value.trim().toLowerCase();
+    render();
+  };
+  document.addEventListener("keydown", (e) => {
+    if (dialog.open || e.isComposing) return;
+    const search = $("search");
+    if (
+      (e.key === "/" && e.target !== search) ||
+      ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k")
+    ) {
+      e.preventDefault();
+      search.focus();
+      search.select();
     }
-    if (archived.length > 0) {
-      archiveCountEl.textContent = `(${archived.length})`;
-      archiveList.innerHTML = archived.map(renderArchiveItem).join('');
-      archiveEl.style.display = 'block';
-    } else {
-      archiveEl.style.display = 'none';
+    if (e.key === "Escape") {
+      search.value = "";
+      query = "";
+      clearSelection();
+      search.focus();
     }
-  } catch (err) {
-    console.warn('[tabflow] Could not load saved tabs:', err);
-    column.style.display = 'none';
-  }
-}
-
-function renderDeferredItem(item) {
-  let domain = '';
-  try { domain = new URL(item.url).hostname.replace(/^www\./, ''); } catch {}
-  const faviconUrl = `https://www.google.com/s2/favicons?domain=${domain}&sz=16`;
-  return `
-    <div class="deferred-item" data-deferred-id="${item.id}">
-      <input type="checkbox" class="deferred-checkbox" data-action="check-deferred" data-deferred-id="${item.id}">
-      <div class="deferred-info">
-        <a href="${item.url}" target="_blank" rel="noopener" class="deferred-title" title="${(item.title||'').replace(/"/g,'&quot;')}">
-          <img src="${faviconUrl}" alt="" style="width:14px;height:14px;vertical-align:-2px;margin-right:4px" onerror="this.style.display='none'">${item.title || item.url}
-        </a>
-        <div class="deferred-meta"><span>${domain}</span><span>${timeAgo(item.savedAt)}</span></div>
-      </div>
-      <button class="deferred-dismiss" data-action="dismiss-deferred" data-deferred-id="${item.id}" title="Dismiss">
-        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" /></svg>
-      </button>
-    </div>`;
-}
-
-function renderArchiveItem(item) {
-  const ago = item.completedAt ? timeAgo(item.completedAt) : timeAgo(item.savedAt);
-  return `
-    <div class="archive-item">
-      <a href="${item.url}" target="_blank" rel="noopener" class="archive-item-title" title="${(item.title||'').replace(/"/g,'&quot;')}">${item.title || item.url}</a>
-      <span class="archive-item-date">${ago}</span>
-    </div>`;
-}
-
-
-/* ----------------------------------------------------------------
-   MAIN DASHBOARD RENDERER
-   ---------------------------------------------------------------- */
-
-async function renderStaticDashboard() {
-  const greetingEl = document.getElementById('greeting');
-  const dateEl     = document.getElementById('dateDisplay');
-  if (greetingEl) greetingEl.textContent = getGreeting();
-  if (dateEl)     dateEl.textContent     = getDateDisplay();
-
-  await fetchOpenTabs();
-  const realTabs = getRealTabs();
-
-  // Landing page detection
-  const LANDING_PAGE_PATTERNS = [
-    { hostname: 'mail.google.com',     test: (p, h) => !h.includes('#inbox/') && !h.includes('#sent/') && !h.includes('#search/') },
-    { hostname: 'x.com',               pathExact: ['/home'] },
-    { hostname: 'www.linkedin.com',    pathExact: ['/'] },
-    { hostname: 'github.com',          pathExact: ['/'] },
-    { hostname: 'www.youtube.com',     pathExact: ['/'] },
-    ...(typeof LOCAL_LANDING_PAGE_PATTERNS !== 'undefined' ? LOCAL_LANDING_PAGE_PATTERNS : []),
-  ];
-
-  function isLandingPage(url) {
-    try {
-      const parsed = new URL(url);
-      return LANDING_PAGE_PATTERNS.some(p => {
-        const hostnameMatch = p.hostname ? parsed.hostname === p.hostname
-          : p.hostnameEndsWith ? parsed.hostname.endsWith(p.hostnameEndsWith) : false;
-        if (!hostnameMatch) return false;
-        if (p.test)       return p.test(parsed.pathname, url);
-        if (p.pathPrefix) return parsed.pathname.startsWith(p.pathPrefix);
-        if (p.pathExact)  return p.pathExact.includes(parsed.pathname);
-        return parsed.pathname === '/';
-      });
-    } catch { return false; }
-  }
-
-  domainGroups = [];
-  const groupMap    = {};
-  const landingTabs = [];
-  const customGroups = typeof LOCAL_CUSTOM_GROUPS !== 'undefined' ? LOCAL_CUSTOM_GROUPS : [];
-
-  function matchCustomGroup(url) {
-    try {
-      const parsed = new URL(url);
-      return customGroups.find(r => {
-        const hostMatch = r.hostname ? parsed.hostname === r.hostname
-          : r.hostnameEndsWith ? parsed.hostname.endsWith(r.hostnameEndsWith) : false;
-        if (!hostMatch) return false;
-        if (r.pathPrefix) return parsed.pathname.startsWith(r.pathPrefix);
-        return true;
-      }) || null;
-    } catch { return null; }
-  }
-
-  for (const tab of realTabs) {
-    try {
-      if (isLandingPage(tab.url)) { landingTabs.push(tab); continue; }
-      const customRule = matchCustomGroup(tab.url);
-      if (customRule) {
-        const key = customRule.groupKey;
-        if (!groupMap[key]) groupMap[key] = { domain: key, label: customRule.groupLabel, tabs: [] };
-        groupMap[key].tabs.push(tab);
-        continue;
+    if (query && ["ArrowDown", "ArrowUp", "Enter"].includes(e.key)) {
+      const rows = [...document.querySelectorAll("#content .jump")];
+      if (!rows.length) return;
+      if (e.key === "Enter") {
+        if (e.target === search) {
+          e.preventDefault();
+          rows[0].click();
+        }
+        return;
       }
-      let hostname = tab.url && tab.url.startsWith('file://') ? 'local-files' : new URL(tab.url).hostname;
-      if (!hostname) continue;
-      if (!groupMap[hostname]) groupMap[hostname] = { domain: hostname, tabs: [] };
-      groupMap[hostname].tabs.push(tab);
-    } catch {}
-  }
-
-  if (landingTabs.length > 0) groupMap['__landing-pages__'] = { domain: '__landing-pages__', tabs: landingTabs };
-
-  const landingHostnames = new Set(LANDING_PAGE_PATTERNS.map(p => p.hostname).filter(Boolean));
-  const landingSuffixes  = LANDING_PAGE_PATTERNS.map(p => p.hostnameEndsWith).filter(Boolean);
-  function isLandingDomain(domain) {
-    return landingHostnames.has(domain) || landingSuffixes.some(s => domain.endsWith(s));
-  }
-
-  domainGroups = Object.values(groupMap).sort((a, b) => {
-    const aL = a.domain === '__landing-pages__', bL = b.domain === '__landing-pages__';
-    if (aL !== bL) return aL ? -1 : 1;
-    const aP = isLandingDomain(a.domain), bP = isLandingDomain(b.domain);
-    if (aP !== bP) return aP ? -1 : 1;
-    return b.tabs.length - a.tabs.length;
+      e.preventDefault();
+      const i = rows.indexOf(document.activeElement);
+      rows[
+        (i + (e.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length
+      ].focus();
+    }
   });
-
-  const openTabsSection      = document.getElementById('openTabsSection');
-  const openTabsMissionsEl   = document.getElementById('openTabsMissions');
-  const openTabsSectionCount = document.getElementById('openTabsSectionCount');
-  const openTabsSectionTitle = document.getElementById('openTabsSectionTitle');
-
-  if (domainGroups.length > 0 && openTabsSection) {
-    if (openTabsSectionTitle) openTabsSectionTitle.textContent = 'Open tabs';
-    openTabsSectionCount.innerHTML = `${domainGroups.length} domain${domainGroups.length !== 1 ? 's' : ''} &nbsp;&middot;&nbsp; <button class="action-btn close-tabs" data-action="close-all-open-tabs" style="font-size:11px;padding:3px 10px;">${ICONS.close} Close all ${realTabs.length} tabs</button>`;
-    openTabsMissionsEl.innerHTML = domainGroups.map(g => renderDomainCard(g)).join('');
-    openTabsSection.style.display = 'block';
-  } else if (openTabsSection) {
-    openTabsSection.style.display = 'none';
-  }
-
-  // Update AI button availability
-  updateAIButtonState();
-
-  const statTabs = document.getElementById('statTabs');
-  if (statTabs) statTabs.textContent = openTabs.length;
-
-  checkTabOutDupes();
-  await renderDeferredColumn();
-}
-
-async function renderAIDashboard() {
-  // Map missions back to tab objects
-  const realTabs  = getRealTabs();
-  const tabsByUrl = {};
-  for (const tab of realTabs) tabsByUrl[tab.url] = tab;
-
-  aiMissions = aiMissions.map(m => ({
-    ...m,
-    tabs: (m.tabUrls || []).map(url => tabsByUrl[url]).filter(Boolean),
-  }));
-
-  const openTabsSection      = document.getElementById('openTabsSection');
-  const openTabsMissionsEl   = document.getElementById('openTabsMissions');
-  const openTabsSectionCount = document.getElementById('openTabsSectionCount');
-  const openTabsSectionTitle = document.getElementById('openTabsSectionTitle');
-
-  if (openTabsSectionTitle) openTabsSectionTitle.textContent = 'AI missions';
-
-  const totalTabs = aiMissions.reduce((s, m) => s + (m.tabs || []).length, 0);
-  openTabsSectionCount.innerHTML = `${aiMissions.length} mission${aiMissions.length !== 1 ? 's' : ''} &nbsp;&middot;&nbsp; ${totalTabs} tabs &nbsp;&middot;&nbsp; <button class="action-btn" data-action="exit-ai-mode" style="font-size:11px;padding:3px 10px;">${ICONS.refresh} Back to domains</button>`;
-
-  openTabsMissionsEl.innerHTML = aiMissions.map((m, i) => renderAIMissionCard(m, i)).join('');
-  openTabsSection.style.display = 'block';
-
-  // Show witty comment if present
-  const commentEl = document.getElementById('aiWittyComment');
-  if (commentEl && aiWittyComment) {
-    commentEl.textContent = aiWittyComment;
-    commentEl.style.display = 'block';
-  } else if (commentEl) {
-    commentEl.style.display = 'none';
-  }
-}
-
-async function updateAIButtonState() {
-  const btn    = document.getElementById('organizeAIBtn');
-  const config = await getAIConfig();
-  if (!btn) return;
-  if (!config || !config.apiKey) {
-    btn.title = 'Set up your API key in AI Settings first';
-    btn.classList.add('btn-needs-config');
-  } else {
-    btn.title = 'Organize tabs into AI missions';
-    btn.classList.remove('btn-needs-config');
-  }
-}
-
-async function renderDashboard() {
-  if (aiMode) {
-    await renderAIDashboard();
-  } else {
-    await renderStaticDashboard();
-  }
-}
-
-
-/* ----------------------------------------------------------------
-   EVENT HANDLERS
-   ---------------------------------------------------------------- */
-
-document.addEventListener('click', async (e) => {
-  const actionEl = e.target.closest('[data-action]');
-  if (!actionEl) return;
-  const action = actionEl.dataset.action;
-
-  // ---- Modal close ----
-  if (action === 'close-modal') { closeModal(); return; }
-
-  // ---- AI organize ----
-  if (action === 'organize-ai') {
-    const config = await getAIConfig();
-    if (!config || !config.apiKey) {
-      // Open settings if not configured
-      document.getElementById('aiSettingsPanel').style.display = 'block';
-      await renderAISettingsPanel();
-      return;
-    }
-
-    const btn = document.getElementById('organizeAIBtn');
-    if (btn) { btn.disabled = true; btn.textContent = 'Thinking…'; }
-
-    const realTabs  = getRealTabs();
-    const result    = await organizeWithAI(realTabs);
-
-    if (btn) { btn.disabled = false; btn.innerHTML = `${ICONS.ai} Organize with AI`; }
-
-    if (result.error) {
-      const msgs = {
-        'no-config':   'Add your API key in AI Settings first.',
-        'auth-failed': 'API key rejected. Check your key in AI Settings.',
-        'rate-limited':'Rate limited. Try again in a moment.',
-        'bad-response':'AI returned an unexpected format. Try again.',
-        'bad-json':    'AI response could not be parsed. Try again.',
-        'network':     'Network error. Check your connection.',
-        'api-error':   'API error. Check your provider settings.',
-      };
-      showToast(msgs[result.error] || 'Something went wrong. Try again.', 'error');
-      return;
-    }
-
-    aiMissions     = result.missions;
-    aiWittyComment = result.wittyComment || '';
-    aiMode         = true;
-
-    if (result.fromCache) showToast('Loaded from cache (same tabs as last time)');
-    else showToast('Missions created! ✨');
-
-    await renderAIDashboard();
-    return;
-  }
-
-  // ---- Exit AI mode ----
-  if (action === 'exit-ai-mode') {
-    aiMode = false;
-    const commentEl = document.getElementById('aiWittyComment');
-    if (commentEl) commentEl.style.display = 'none';
-    await renderStaticDashboard();
-    return;
-  }
-
-  // ---- Open AI settings ----
-  if (action === 'open-ai-settings') {
-    const panel = document.getElementById('aiSettingsPanel');
-    if (!panel) return;
-    const isVisible = panel.style.display === 'block';
-    panel.style.display = isVisible ? 'none' : 'block';
-    if (!isVisible) await renderAISettingsPanel();
-    return;
-  }
-
-  // ---- Save AI settings ----
-  if (action === 'save-ai-settings') {
-    const apiKey  = document.getElementById('aiApiKey')?.value?.trim();
-    const baseUrl = document.getElementById('aiBaseUrl')?.value?.trim();
-    const model   = document.getElementById('aiModel')?.value?.trim();
-    const rules   = document.getElementById('aiCustomRules')?.value?.trim();
-    await saveAIConfig({ apiKey, baseUrl, model });
-    if (rules !== undefined) await saveCustomRules(rules);
-    await clearMissionCache(); // clear cache when config changes
-    document.getElementById('aiSettingsPanel').style.display = 'none';
-    showToast('AI settings saved ✓');
-    await updateAIButtonState();
-    return;
-  }
-
-  // ---- Close AI settings ----
-  if (action === 'close-ai-settings') {
-    document.getElementById('aiSettingsPanel').style.display = 'none';
-    return;
-  }
-
-  // ---- Rename AI mission (FIX ③) ----
-  if (action === 'rename-mission') {
-    const idx     = parseInt(actionEl.dataset.missionIndex, 10);
-    const mission = aiMissions[idx];
-    if (!mission) return;
-
-    const labelEl = document.querySelector(`.mission-label[data-mission-index="${idx}"]`);
-    if (!labelEl) return;
-
-    const input = document.createElement('input');
-    input.type  = 'text';
-    input.value = mission.name;
-    input.className = 'mission-rename-input';
-    labelEl.replaceWith(input);
-    input.focus();
-    input.select();
-
-    const commit = async () => {
-      const newName = input.value.trim() || mission.name;
-      aiMissions[idx].name = newName;
-      const span       = document.createElement('span');
-      span.className   = 'mission-label';
-      span.dataset.missionIndex = idx;
-      span.textContent = newName;
-      input.replaceWith(span);
-      // Update cache with new name
-      const fingerprint = computeFingerprint(getRealTabs());
-      await setCachedMissions(fingerprint, aiMissions);
-    };
-
-    input.addEventListener('blur',  commit);
-    input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); commit(); } if (ev.key === 'Escape') { input.value = mission.name; commit(); } });
-    return;
-  }
-
-  // ---- Re-group a single AI mission (FIX ③) ----
-  if (action === 'regroup-mission') {
-    const idx     = parseInt(actionEl.dataset.missionIndex, 10);
-    const mission = aiMissions[idx];
-    if (!mission) return;
-
-    const config = await getAIConfig();
-    if (!config || !config.apiKey) { showToast('Add your API key in AI Settings first.'); return; }
-
-    actionEl.disabled = true;
-    actionEl.textContent = 'Regrouping…';
-
-    const missionTabs = mission.tabs || [];
-    const tabList     = missionTabs.map((t, i) => `[${i}] ${t.title || ''} — ${t.url}`).join('\n');
-    const customRules = await getCustomRules();
-
-    const systemPrompt = `You are a tab organizer. The user thinks the following tabs might belong to multiple missions. 
-Re-split them into 2–4 sub-missions (or keep as 1 if they really do belong together).
-Return ONLY valid JSON with this shape:
-{ "missions": [{ "name": "...", "emoji": "...", "tabUrls": ["..."] }] }
-${customRules ? `\nUser's custom rules:\n${customRules}` : ''}`;
-
+  await load();
+  for (const event of [
+    "onCreated",
+    "onRemoved",
+    "onAttached",
+    "onDetached",
+    "onMoved",
+    "onActivated",
+    "onReplaced",
+  ])
+    chrome.tabs[event].addListener(schedule);
+  chrome.tabs.onUpdated.addListener((_, change) => {
+    if (
+      ["url", "title", "pinned", "audible", "groupId", "status"].some(
+        (k) => k in change,
+      )
+    )
+      schedule();
+  });
+  chrome.storage.onChanged.addListener(async (changes, area) => {
     try {
-      const baseUrl = (config.baseUrl || 'https://api.openai.com').replace(/\/$/, '');
-      const res     = await fetch(`${baseUrl}/v1/chat/completions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${config.apiKey}` },
-        body: JSON.stringify({
-          model:       config.model || 'gpt-4o-mini',
-          max_tokens:  800,
-          temperature: 0.3,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user',   content: tabList },
-          ],
-        }),
-      });
-
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data    = await res.json();
-      const content = data?.choices?.[0]?.message?.content || '';
-      const parsed  = JSON.parse(content.replace(/```json|```/g, '').trim());
-
-      if (parsed.missions && parsed.missions.length > 0) {
-        // Replace this mission with the new sub-missions
-        aiMissions.splice(idx, 1, ...parsed.missions);
-        // Update cache
-        const fingerprint = computeFingerprint(getRealTabs());
-        await setCachedMissions(fingerprint, aiMissions);
-        await renderAIDashboard();
-        showToast(`Split into ${parsed.missions.length} missions`);
-      } else {
-        showToast('Nothing to split — they belong together.');
+      if (area === "local") schedule();
+      if (
+        area === "sync" &&
+        prefs.sync &&
+        Object.keys(changes).some((k) => k.startsWith("read:"))
+      ) {
+        await syncLibrary();
+        schedule();
       }
-    } catch (err) {
-      showToast('Re-group failed. Try again.');
-    } finally {
-      actionEl.disabled    = false;
-      actionEl.innerHTML   = `${ICONS.refresh} Re-group`;
+    } catch {
+      failRead();
     }
-    return;
-  }
-
-  // ---- Close an AI mission ----
-  if (action === 'close-ai-mission') {
-    const idx  = parseInt(actionEl.dataset.missionIndex, 10);
-    const mission = aiMissions[idx];
-    if (!mission) return;
-    const urls = (mission.tabs || []).map(t => t.url);
-    await closeTabsExact(urls);
-    playCloseSound();
-    const card = actionEl.closest('.mission-card');
-    if (card) animateCardOut(card);
-    aiMissions.splice(idx, 1);
-    showToast(`Closed ${urls.length} tab${urls.length !== 1 ? 's' : ''}`);
-    const statTabs = document.getElementById('statTabs');
-    if (statTabs) statTabs.textContent = openTabs.length;
-    return;
-  }
-
-  // ---- Close duplicate TabFlow tabs ----
-  if (action === 'close-tabout-dupes') {
-    await closeTabOutDupes();
-    playCloseSound();
-    const banner = document.getElementById('tabOutDupeBanner');
-    if (banner) { banner.style.transition = 'opacity 0.4s'; banner.style.opacity = '0'; setTimeout(() => { banner.style.display = 'none'; banner.style.opacity = '1'; }, 400); }
-    showToast('Closed extra TabFlow tabs');
-    return;
-  }
-
-  const card = actionEl.closest('.mission-card');
-
-  // ---- Expand overflow chips ----
-  if (action === 'expand-chips') {
-    const overflowContainer = actionEl.parentElement.querySelector('.page-chips-overflow');
-    if (overflowContainer) { overflowContainer.style.display = 'contents'; actionEl.remove(); }
-    return;
-  }
-
-  // ---- Focus a tab ----
-  if (action === 'focus-tab') {
-    const tabUrl = actionEl.dataset.tabUrl;
-    if (tabUrl) await focusTab(tabUrl);
-    return;
-  }
-
-  // ---- Close a single tab ----
-  if (action === 'close-single-tab') {
-    e.stopPropagation();
-    const tabUrl = actionEl.dataset.tabUrl;
-    if (!tabUrl) return;
-    const allTabs = await chrome.tabs.query({});
-    const match   = allTabs.find(t => t.url === tabUrl);
-    if (match) await chrome.tabs.remove(match.id);
-    await fetchOpenTabs();
-    playCloseSound();
-    const chip = actionEl.closest('.page-chip');
-    if (chip) {
-      const rect = chip.getBoundingClientRect();
-      shootConfetti(rect.left + rect.width / 2, rect.top + rect.height / 2);
-      chip.style.transition = 'opacity 0.2s, transform 0.2s';
-      chip.style.opacity    = '0';
-      chip.style.transform  = 'scale(0.8)';
-      setTimeout(() => {
-        chip.remove();
-        document.querySelectorAll('.mission-card').forEach(c => {
-          if (c.querySelectorAll('.page-chip[data-action="focus-tab"]').length === 0) animateCardOut(c);
-        });
-      }, 200);
-    }
-    const statTabs = document.getElementById('statTabs');
-    if (statTabs) statTabs.textContent = openTabs.length;
-    showToast('Tab closed');
-    return;
-  }
-
-  // ---- Save a single tab for later ----
-  if (action === 'defer-single-tab') {
-    e.stopPropagation();
-    const tabUrl   = actionEl.dataset.tabUrl;
-    const tabTitle = actionEl.dataset.tabTitle || tabUrl;
-    if (!tabUrl) return;
-    const saved = await saveTabForLater({ url: tabUrl, title: tabTitle });
-    if (!saved) return;
-    const allTabs = await chrome.tabs.query({});
-    const match   = allTabs.find(t => t.url === tabUrl);
-    if (match) await chrome.tabs.remove(match.id);
-    await fetchOpenTabs();
-    const chip = actionEl.closest('.page-chip');
-    if (chip) { chip.style.transition = 'opacity 0.2s, transform 0.2s'; chip.style.opacity = '0'; chip.style.transform = 'scale(0.8)'; setTimeout(() => chip.remove(), 200); }
-    showToast('Saved for later');
-    await renderDeferredColumn();
-    return;
-  }
-
-  // ---- Check off a saved tab ----
-  if (action === 'check-deferred') {
-    const id = actionEl.dataset.deferredId;
-    if (!id) return;
-    await checkOffSavedTab(id);
-    const item = actionEl.closest('.deferred-item');
-    if (item) {
-      item.classList.add('checked');
-      setTimeout(() => { item.classList.add('removing'); setTimeout(() => { item.remove(); renderDeferredColumn(); }, 300); }, 800);
-    }
-    return;
-  }
-
-  // ---- Dismiss a saved tab ----
-  if (action === 'dismiss-deferred') {
-    const id = actionEl.dataset.deferredId;
-    if (!id) return;
-    await dismissSavedTab(id);
-    const item = actionEl.closest('.deferred-item');
-    if (item) { item.classList.add('removing'); setTimeout(() => { item.remove(); renderDeferredColumn(); }, 300); }
-    return;
-  }
-
-  // ---- Close all tabs in a domain group ----
-  if (action === 'close-domain-tabs') {
-    const domainId = actionEl.dataset.domainId;
-    const group    = domainGroups.find(g => 'domain-' + g.domain.replace(/[^a-z0-9]/g, '-') === domainId);
-    if (!group) return;
-    const urls     = group.tabs.map(t => t.url);
-    const useExact = group.domain === '__landing-pages__' || !!group.label;
-    if (useExact) await closeTabsExact(urls); else await closeTabsByUrls(urls);
-    if (card) { playCloseSound(); animateCardOut(card); }
-    domainGroups.splice(domainGroups.indexOf(group), 1);
-    const groupLabel = group.domain === '__landing-pages__' ? 'Homepages' : (group.label || friendlyDomain(group.domain));
-    showToast(`Closed ${urls.length} tab${urls.length !== 1 ? 's' : ''} from ${groupLabel}`);
-    const statTabs = document.getElementById('statTabs');
-    if (statTabs) statTabs.textContent = openTabs.length;
-    return;
-  }
-
-  // ---- Window breakdown (FIX ⑤) ----
-  if (action === 'show-window-breakdown') {
-    const domainId = actionEl.dataset.domainId;
-    const group    = domainGroups.find(g => 'domain-' + g.domain.replace(/[^a-z0-9]/g, '-') === domainId);
-    if (group) showWindowBreakdown(group);
-    return;
-  }
-
-  // ---- Dedup ----
-  if (action === 'dedup-keep-one') {
-    const urlsEncoded = actionEl.dataset.dupeUrls || '';
-    const urls        = urlsEncoded.split(',').map(u => decodeURIComponent(u)).filter(Boolean);
-    if (urls.length === 0) return;
-    await closeDuplicateTabs(urls, true);
-    playCloseSound();
-    actionEl.style.transition = 'opacity 0.2s'; actionEl.style.opacity = '0';
-    setTimeout(() => actionEl.remove(), 200);
-    if (card) {
-      card.querySelectorAll('.chip-dupe-badge').forEach(b => { b.style.transition = 'opacity 0.2s'; b.style.opacity = '0'; setTimeout(() => b.remove(), 200); });
-      card.querySelectorAll('.open-tabs-badge').forEach(badge => { if (badge.textContent.includes('duplicate')) { badge.style.transition = 'opacity 0.2s'; badge.style.opacity = '0'; setTimeout(() => badge.remove(), 200); } });
-      card.classList.remove('has-amber-bar'); card.classList.add('has-neutral-bar');
-    }
-    showToast('Closed duplicates, kept one copy each');
-    return;
-  }
-
-  // ---- Close ALL open tabs ----
-  if (action === 'close-all-open-tabs') {
-    const allUrls = openTabs.filter(t => t.url && !t.url.startsWith('chrome') && !t.url.startsWith('about:')).map(t => t.url);
-    await closeTabsByUrls(allUrls);
-    playCloseSound();
-    document.querySelectorAll('#openTabsMissions .mission-card').forEach(c => {
-      shootConfetti(c.getBoundingClientRect().left + c.offsetWidth / 2, c.getBoundingClientRect().top + c.offsetHeight / 2);
-      animateCardOut(c);
-    });
-    showToast('All tabs closed. Fresh start.');
-    return;
-  }
-});
-
-// Modal overlay click-outside to close
-document.addEventListener('click', (e) => {
-  if (e.target.id === 'tabOutModal') closeModal();
-});
-
-// Archive toggle
-document.addEventListener('click', (e) => {
-  const toggle = e.target.closest('#archiveToggle');
-  if (!toggle) return;
-  toggle.classList.toggle('open');
-  const body = document.getElementById('archiveBody');
-  if (body) body.style.display = body.style.display === 'none' ? 'block' : 'none';
-});
-
-// Archive search
-document.addEventListener('input', async (e) => {
-  if (e.target.id !== 'archiveSearch') return;
-  const q = e.target.value.trim().toLowerCase();
-  const archiveList = document.getElementById('archiveList');
-  if (!archiveList) return;
-  try {
-    const { archived } = await getSavedTabs();
-    if (q.length < 2) { archiveList.innerHTML = archived.map(renderArchiveItem).join(''); return; }
-    const results = archived.filter(item => (item.title || '').toLowerCase().includes(q) || (item.url || '').toLowerCase().includes(q));
-    archiveList.innerHTML = results.map(renderArchiveItem).join('') || '<div style="font-size:12px;color:var(--muted);padding:8px 0">No results</div>';
-  } catch (err) { console.warn('[tabflow] Archive search failed:', err); }
-});
-
-
-/* ----------------------------------------------------------------
-   INITIALIZE
-   ---------------------------------------------------------------- */
-renderDashboard();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) schedule();
+  });
+  theme.addEventListener("change", render);
+}
+start().catch(failRead);

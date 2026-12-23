@@ -1,0 +1,100 @@
+import { chromium } from "playwright";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import assert from "node:assert/strict";
+const dir = mkdtempSync(join(tmpdir(), "tabflow-release-"));
+execFileSync("unzip", ["-q", "dist/TabFlow-3.0.0.zip", "-d", dir]);
+const c = await chromium.launchPersistentContext("", {
+  channel: "chromium",
+  headless: true,
+  locale: "en-US",
+  args: ["--disable-extensions-except=" + dir, "--load-extension=" + dir],
+});
+try {
+  const sw =
+    c.serviceWorkers()[0] ||
+    (await c.waitForEvent("serviceworker", { timeout: 12000 }));
+  const root = "chrome-extension://" + new URL(sw.url()).host;
+  const errors = [],
+    external = [];
+  await c.route(/^https?:/, (route) => {
+    const r = route.request();
+    if (
+      r.resourceType() === "document" &&
+      r.url().startsWith("https://sample.test/")
+    )
+      return route.fulfill({
+        contentType: "text/html",
+        body: "<title>Demo " + new URL(r.url()).pathname.slice(1) + "</title>",
+      });
+    external.push(r.url());
+    return route.abort();
+  });
+  for (const slug of ["one", "two", "two"]) {
+    const page = await c.newPage();
+    await page.goto("https://sample.test/" + slug);
+  }
+  const d = await c.newPage();
+  d.on("pageerror", (e) => errors.push(e.message));
+  d.setDefaultTimeout(6500);
+  await d.goto(root + "/index.html");
+  const click = (name) => d.getByRole("button", { name, exact: true }).click();
+  await d.getByText("sample.test", { exact: true }).first().waitFor();
+  await click("Save for later · Demo one");
+  await d.getByText("Saved for later", { exact: true }).waitFor();
+  await click("Review");
+  await d.locator("dialog .primary").click();
+  await d.waitForFunction(
+    async () =>
+      (await chrome.tabs.query({})).filter((t) =>
+        t.url.startsWith("https://sample.test/"),
+      ).length === 2,
+  );
+  await click("Reopen");
+  await d.waitForFunction(
+    async () =>
+      (await chrome.tabs.query({})).filter((t) =>
+        t.url.startsWith("https://sample.test/"),
+      ).length === 3,
+  );
+  await click("Organize");
+  await click("Use local groups");
+  await d.getByRole("heading", { name: "Missions", exact: true }).waitFor();
+  await click("Save set");
+  await d.locator("dialog .primary").click();
+  await d.getByRole("heading", { name: "Workspaces", exact: true }).waitFor();
+  await click("Open tabs");
+  await click("Close · Demo one");
+  await click("Workspaces");
+  await click("Resume · 1");
+  await d.locator("dialog .primary").click();
+  await d.waitForFunction(async () =>
+    (await chrome.tabs.query({})).some(
+      (t) => t.url === "https://sample.test/one",
+    ),
+  );
+  await click("Open tabs");
+  for (const width of [1280, 900, 520, 360]) {
+    await d.setViewportSize({ width, height: 700 });
+    assert.ok(
+      await d.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+      "overflow at " + width,
+    );
+  }
+  await click("Settings");
+  await d.locator("dialog select").first().selectOption("zh");
+  await d.locator("dialog .actions .primary").click();
+  await d.getByRole("heading", { name: "打开的标签" }).waitFor();
+  await d.reload();
+  await d.getByRole("heading", { name: "打开的标签" }).waitFor();
+  assert.deepEqual(external, []);
+  assert.deepEqual(errors, []);
+  console.log("Packaged Chromium smoke passed");
+} finally {
+  await c.close();
+  rmSync(dir, { recursive: true, force: true });
+}
