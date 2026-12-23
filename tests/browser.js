@@ -100,6 +100,44 @@ try {
       "overflow at " + width,
     );
   }
+  // Put a protected copy in a second real window. Only eligible pages
+  // in the dashboard window can be included in a native Chrome group.
+  const other = await d.evaluate(async () => {
+    const win = await chrome.windows.create({
+      url: "https://sample.test/one",
+      focused: false,
+    });
+    await chrome.tabs.update(win.tabs[0].id, { pinned: true });
+    return win.tabs[0].id;
+  });
+  await d.waitForFunction(
+    () => document.querySelectorAll("#content .row").length === 4,
+  );
+  await click("Actions for sample.test");
+  await click("Create Chrome group");
+  await d.locator("dialog .primary").click();
+  await d.waitForFunction(
+    async () =>
+      (await chrome.tabs.query({})).filter((p) => p.groupId !== -1).length ===
+      3,
+  );
+  await click("Ungroup");
+  await d.waitForFunction(async () =>
+    (await chrome.tabs.query({})).every((p) => p.groupId === -1),
+  );
+  await click("Review");
+  assert.equal(await d.locator("dialog input:disabled").count(), 1);
+  await d.locator("dialog .primary").click();
+  await d.waitForFunction(
+    async () =>
+      (await chrome.tabs.query({})).filter((t) =>
+        t.url.startsWith("https://sample.test/"),
+      ).length === 2,
+  );
+  assert.equal(
+    await d.evaluate(async (id) => (await chrome.tabs.get(id)).pinned, other),
+    true,
+  );
   await click("Settings");
   await d.locator("dialog select").first().selectOption("zh");
   await d.locator("dialog .actions .primary").click();

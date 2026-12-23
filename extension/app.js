@@ -23,11 +23,12 @@ import {
   savePage,
   erase,
   syncLibrary,
-  isItem,
+  readBackup,
 } from "./store.js";
 import {
   reconcile,
   mission,
+  combine,
   move,
   plan,
   parseRules,
@@ -59,6 +60,7 @@ let prefs = {},
   expanded = new Set(),
   picking = false,
   windows = [],
+  extraBoards = [],
   activeJob = null,
   serialNo = 0,
   timer,
@@ -258,6 +260,15 @@ async function load() {
   saved = libraryRows;
   current = win.id;
   tabs = all.filter(eligible);
+  extraBoards = chrome.runtime
+    ? all.filter(
+        (p) =>
+          p.windowId === current &&
+          !p.active &&
+          !protectedTab(p) &&
+          p.url === chrome.runtime.getURL("index.html"),
+      )
+    : [];
   if (
     scope !== "all" &&
     current !== Number(scope) &&
@@ -424,6 +435,30 @@ function render() {
     return;
   }
   if (view === "tabs") {
+    if (extraBoards.length)
+      notice.append(
+        el(
+          "div",
+          "banner flex",
+          icon("tabs"),
+          el(
+            "strong",
+            "",
+            t(
+              "Other TabFlow pages in this window",
+              "该窗口中的其他 TabFlow 页面",
+            ) +
+              " · " +
+              extraBoards.length,
+          ),
+          btn(
+            t("Review", "核对"),
+            "right",
+            () => reviewBoards(extraBoards),
+            "outline",
+          ),
+        ),
+      );
     bar.append(
       select(
         t("Window", "窗口"),
@@ -755,7 +790,8 @@ function card(name, list, g) {
     ),
   );
   const limit = expanded.has(key) ? list.length : layout === "list" ? 12 : 6;
-  for (const p of list.slice(0, limit)) box.append(tabRow(p, !!g || n > 1));
+  for (const p of list.slice(0, limit))
+    box.append(tabRow(p, g ? true : n > 1 ? "window" : false));
   const foot = el("div", "foot");
   if (list.length > limit)
     foot.append(
@@ -806,7 +842,13 @@ function tabRow(p, details) {
   const jump = btn(title(p), null, () => focus(p), "jump");
   jump.title = title(p) + " · " + host(p) + " · " + windowName(p.windowId);
   if (details)
-    jump.append(el("small", "", host(p) + " · " + windowName(p.windowId)));
+    jump.append(
+      el(
+        "small",
+        "",
+        (details === "window" ? "" : host(p) + " · ") + windowName(p.windowId),
+      ),
+    );
   const row = el("div", "row");
   if (picking && !query) {
     const choice = input("", "checkbox");
@@ -817,7 +859,7 @@ function tabRow(p, details) {
       render();
     };
     row.append(choice);
-  } else if (details) row.append(tile(host(p)));
+  } else if (details === true) row.append(tile(host(p)));
   if (p.pinned || p.audible) {
     const mark = icon(p.pinned ? "pin" : "sound");
     mark.classList.add("ind");
@@ -906,6 +948,30 @@ function tabMenu(p) {
           )
         : el("p", "muted", t("Protected tab", "已保护标签")),
     ),
+  );
+}
+function reviewBoards(snapshot) {
+  confirmBox(
+    t("Close extra TabFlow pages?", "关闭多余的 TabFlow 页面？"),
+    t(
+      "Only inactive TabFlow pages in this window will close. Unsaved settings may be lost.",
+      "仅关闭本窗口后台的 TabFlow 页面，未保存的设置可能丢失。",
+    ),
+    async () => {
+      const self = await chrome.tabs.getCurrent();
+      for (const old of snapshot) {
+        const p = await chrome.tabs.get(old.id).catch(() => null);
+        if (
+          p &&
+          p.id !== self.id &&
+          !p.active &&
+          !protectedTab(p) &&
+          p.windowId === self.windowId &&
+          p.url === chrome.runtime.getURL("index.html")
+        )
+          await chrome.tabs.remove(p.id);
+      }
+    },
   );
 }
 function listActions(list) {
@@ -1710,22 +1776,7 @@ function importData() {
         async () => {
           const f = picker.files[0];
           if (!f || f.size > 5000000) throw Error("invalid");
-          const data = JSON.parse(await f.text());
-          if (
-            data.schema !== 3 ||
-            !Array.isArray(data.saved) ||
-            !data.saved.every(isItem) ||
-            !Array.isArray(data.spaces) ||
-            !data.spaces.every(
-              (s) =>
-                typeof s.name === "string" &&
-                typeof s.id === "string" &&
-                Array.isArray(s.pages) &&
-                s.pages.length &&
-                s.pages.every((p) => web(p.url) && typeof p.title === "string"),
-            )
-          )
-            throw Error("invalid");
+          const data = readBackup(JSON.parse(await f.text()));
           await update("spaces", spaces, [
             ...spaces,
             ...data.spaces.filter((s) => !spaces.some((x) => x.id === s.id)),
@@ -1827,8 +1878,9 @@ async function organizer(single = null) {
               JSON.stringify(config)
           )
             throw Error("changed");
+          const suggestions = result.groups.map((g) => mission(g.name, g.tabs));
           await edit(
-            [...fixed, ...result.groups.map((g) => mission(g.name, g.tabs))],
+            single ? [...fixed, ...suggestions] : combine(fixed, suggestions),
             base,
           );
           if (result.repaired)
@@ -1920,7 +1972,7 @@ async function organizer(single = null) {
             const rest = [...bucket(pending, host)].map(([h, list]) =>
               mission(h, list),
             );
-            await edit([...fixed, ...rest], base);
+            await edit(combine(fixed, rest), base);
             dialog.close();
           },
           "outline",
@@ -1939,6 +1991,9 @@ async function organizer(single = null) {
 }
 
 async function start() {
+  dialog.addEventListener("close", () => {
+    if (!dialog.open) dialog.replaceChildren();
+  });
   await migrate();
   if ((await local.get("prefs")).prefs?.sync) await syncLibrary();
   $("finder").prepend(icon("search"));

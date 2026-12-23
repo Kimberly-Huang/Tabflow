@@ -142,3 +142,18 @@ test("legacy upgrade is idempotent and never imports a secret", async () => {
   assert.equal((await library(false, api)).length, 2);
   assert.ok(!JSON.stringify(api.local.data).includes("legacy-secret"));
 });
+import { readBackup } from "../extension/store.js";
+test("backup import accepts ordinary links, strips unrelated fields and rejects invalid or repeated records", () => {
+  const row = { id: "abc", title: "Demo", url: t(1).url, secret: "unused" };
+  const data = {
+    schema: 3,
+    saved: [row],
+    spaces: [{ id: "set", name: "Demo", pages: [row] }],
+  };
+  assert.equal(readBackup(data).saved[0].secret, undefined);
+  assert.equal(readBackup(data).spaces[0].pages[0].secret, undefined);
+  assert.throws(() => readBackup({ ...data, saved: [row, row] }));
+  assert.throws(() =>
+    readBackup({ ...data, saved: [{ ...row, url: "file:///x" }] }),
+  );
+});

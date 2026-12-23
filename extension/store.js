@@ -120,3 +120,60 @@ export async function syncLibrary(api = chrome.storage) {
   }
   return failed;
 }
+
+export function readBackup(data) {
+  if (
+    data?.schema !== 3 ||
+    !Array.isArray(data.saved) ||
+    !Array.isArray(data.spaces)
+  )
+    throw Error("invalid");
+  const saved = data.saved.map((row) => {
+    if (!isItem(row)) throw Error("invalid");
+    return {
+      id: row.id,
+      title: row.title,
+      url: row.url,
+      completed: !!row.completed,
+      savedAt: String(row.savedAt || ""),
+    };
+  });
+  const spaces = data.spaces.map((s) => {
+    if (
+      !s ||
+      typeof s.id !== "string" ||
+      !/^[\w-]{1,100}$/.test(s.id) ||
+      typeof s.name !== "string" ||
+      !s.name.trim() ||
+      !Array.isArray(s.pages) ||
+      !s.pages.length
+    )
+      throw Error("invalid");
+    const pages = s.pages.map((p) => {
+      if (
+        !p ||
+        typeof p.url !== "string" ||
+        !web(p.url) ||
+        typeof p.title !== "string"
+      )
+        throw Error("invalid");
+      return {
+        url: p.url,
+        title: p.title,
+        windowId: Number.isInteger(p.windowId) ? p.windowId : 0,
+        index: Number.isInteger(p.index) ? p.index : 0,
+      };
+    });
+    return {
+      id: s.id,
+      name: s.name.slice(0, 80),
+      note: String(s.note || "").slice(0, 1000),
+      createdAt: Number.isFinite(s.createdAt) ? s.createdAt : Date.now(),
+      pages,
+    };
+  });
+  for (const list of [saved, spaces])
+    if (new Set(list.map((r) => r.id)).size !== list.length)
+      throw Error("invalid");
+  return { saved, spaces };
+}

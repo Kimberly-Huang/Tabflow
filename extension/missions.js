@@ -92,3 +92,17 @@ export function plan(records, tabs, rules, refresh = false) {
   for (const [name, list] of byRule) if (name) fixed.push(mission(name, list));
   return { fixed, pending: byRule.get(undefined) || [] };
 }
+
+// Extend an existing unlocked task without sending its name or its pages
+// to the provider. An explicit split always creates independent tasks.
+export function combine(existing, incoming) {
+  const next = existing.map((g) => ({ ...g, pages: [...g.pages] }));
+  for (const g of incoming) {
+    const match = next.find(
+      (r) => !r.locked && r.name.toLowerCase() === g.name.toLowerCase(),
+    );
+    if (match) match.pages.push(...g.pages);
+    else next.push({ ...g, pages: [...g.pages] });
+  }
+  return next;
+}

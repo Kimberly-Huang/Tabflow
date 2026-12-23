@@ -151,3 +151,33 @@ test("rules are deterministic and incremental", () => {
   );
   assert.deepEqual(result.pending, [tabs[3]]);
 });
+import { combine } from "../extension/missions.js";
+test("incremental suggestions reuse groups without touching locked assignments", () => {
+  const base = [mission("work", [tabs[1]]), mission("Keep", [tabs[2]], true)];
+  const list = combine(base, [
+    mission("Work", [tabs[3]]),
+    mission("Keep", [tabs[4]]),
+  ]);
+  assert.equal(list[0].pages.length, 2);
+  assert.equal(base[0].pages.length, 1);
+  assert.equal(list[1].pages.length, 1);
+  assert.equal(list.length, 3);
+});
+test("300 tabs reattach across new sessions with no member overlap", () => {
+  const many = Array.from({ length: 300 }, (_, i) => ({
+    ...tabs[i % 100],
+    id: i,
+  }));
+  const original = Array.from({ length: 10 }, (_, i) =>
+    mission("Task " + i, many.slice(30 * i, 30 * i + 30)),
+  );
+  const result = reconcile(
+    original,
+    many.map((p) => ({ ...p, id: p.id + 500 })),
+  );
+  assert.equal(result.free.length, 0);
+  assert.equal(
+    new Set(result.groups.flatMap((g) => g.tabs.map((p) => p.id))).size,
+    300,
+  );
+});
