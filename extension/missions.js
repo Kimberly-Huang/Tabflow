@@ -1,0 +1,94 @@
+import { bucket, host, snapshot } from "./tabs.js";
+import { uid } from "./store.js";
+
+// Reconcile exact instances first, then consume remaining same-URL instances
+// once, so two identical pages can belong to different missions.
+export function reconcile(records, tabs) {
+  const used = new Set(),
+    byId = new Map(tabs.map((t) => [t.id, t]));
+  const groups = records.map((r) => ({ ...r, tabs: [] }));
+  for (const exact of [true, false]) {
+    for (const g of groups)
+      for (const p of g.pages) {
+        if (!exact && g.tabs.some((t) => t.id === p.tabId && t.url === p.url))
+          continue;
+        const t = exact
+          ? byId.get(p.tabId)
+          : tabs.find((t) => t.url === p.url && !used.has(t.id));
+        if (t && t.url === p.url && !used.has(t.id)) {
+          used.add(t.id);
+          g.tabs.push(t);
+        }
+      }
+  }
+  return {
+    groups: groups.filter((g) => g.tabs.length),
+    free: tabs.filter((t) => !used.has(t.id)),
+  };
+}
+export function mission(name, tabs, locked = false, id = uid()) {
+  return {
+    id,
+    name: name.trim().slice(0, 80),
+    locked,
+    pages: tabs.map(snapshot),
+  };
+}
+export function move(records, tabs, ids, dest, name) {
+  const { groups } = reconcile(records, tabs);
+  const picked = tabs.filter((t) => ids.includes(t.id));
+  if (!picked.length || (dest && !groups.some((g) => g.id === dest)))
+    throw Error("changed");
+  const next = groups
+    .map((g) => {
+      const keep = g.tabs.filter((t) => !ids.includes(t.id));
+      if (dest === g.id) keep.push(...picked);
+      return mission(g.name, keep, g.locked || dest === g.id, g.id);
+    })
+    .filter((g) => g.pages.length);
+  if (!dest) next.push(mission(name, picked, true));
+  return next;
+}
+export function parseRules(raw = "") {
+  return raw
+    .split("\n")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const i = line.indexOf("=>");
+      if (i < 1 || !line.slice(i + 2).trim()) throw Error("rule");
+      const match = line.slice(0, i).trim().toLowerCase(),
+        name = line
+          .slice(i + 2)
+          .trim()
+          .slice(0, 80);
+      if (!match) throw Error("rule");
+      return { match, name };
+    });
+}
+export function ruleFor(tab, rules) {
+  const url = new URL(tab.url);
+  return rules.find((r) => {
+    if (r.match.startsWith("title:"))
+      return (
+        !!r.match.slice(6).trim() &&
+        (tab.title || "").toLowerCase().includes(r.match.slice(6).trim())
+      );
+    const [domain, ...rest] = r.match.split("/");
+    return (
+      !!domain &&
+      (url.hostname === domain || url.hostname.endsWith("." + domain)) &&
+      url.pathname.toLowerCase().startsWith("/" + rest.join("/"))
+    );
+  })?.name;
+}
+export function plan(records, tabs, rules, refresh = false) {
+  const { groups } = reconcile(records, tabs);
+  const keep = groups.filter((g) => g.locked || !refresh);
+  const used = new Set(keep.flatMap((g) => g.tabs.map((t) => t.id)));
+  const pending = tabs.filter((t) => !used.has(t.id));
+  const byRule = bucket(pending, (t) => ruleFor(t, rules));
+  const fixed = keep.map((g) => mission(g.name, g.tabs, g.locked, g.id));
+  for (const [name, list] of byRule) if (name) fixed.push(mission(name, list));
+  return { fixed, pending: byRule.get(undefined) || [] };
+}
