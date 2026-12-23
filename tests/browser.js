@@ -4,10 +4,21 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
+process.on("uncaughtException", (err) => {
+  console.error(
+    "::error::" +
+      String(err.stack)
+        .replaceAll("%", "%25")
+        .replaceAll("\n", "%0A")
+        .slice(0, 1500),
+  );
+  process.exitCode = 1;
+});
 const dir = mkdtempSync(join(tmpdir(), "tabflow-release-"));
 execFileSync("unzip", ["-q", "dist/TabFlow-3.0.0.zip", "-d", dir]);
 const c = await chromium.launchPersistentContext("", {
   channel: "chromium",
+  executablePath: process.env.TEST_CHROME,
   headless: true,
   locale: "en-US",
   args: ["--disable-extensions-except=" + dir, "--load-extension=" + dir],

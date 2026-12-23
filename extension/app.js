@@ -70,7 +70,7 @@ const lang = () =>
   prefs.lang || ((navigator.language || "").startsWith("zh") ? "zh" : "en");
 const t = (en, zh) => (lang() === "zh" ? zh : en);
 const count = (n, en, zh) =>
-  t(n + " " + en + (n === 1 ? "" : "s"), n + " " + zh);
+  t(n + " " + en + (n === 1 ? "" : en === "match" ? "es" : "s"), n + " " + zh);
 const windowName = (id) =>
   t("Window ", "窗口 ") + (windows.indexOf(id) + 1 || "–");
 const title = (p) => p.title || p.url;
@@ -476,7 +476,7 @@ function render() {
                 (extra === 1 ? "copy" : "copies") +
                 " across " +
                 dupes.length +
-                " URLs",
+                (dupes.length === 1 ? " URL" : " URLs"),
               extra + " 个重复标签，涉及 " + dupes.length + " 个网址",
             ),
           ),

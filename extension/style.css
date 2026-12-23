@@ -689,3 +689,30 @@ hr {
     animation: none !important;
   }
 }
+nav button {
+  flex: none;
+}
+#content:not(.list) .card {
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+}
+#content:not(.list) .foot {
+  margin-top: auto;
+}
+dialog .menu button {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 700px) {
+  nav {
+    scrollbar-width: thin;
+    gap: 2px;
+  }
+  nav button {
+    padding: 9px;
+    gap: 6px;
+  }
+  nav button:not(.active) small {
+    display: none;
+  }
+}
