@@ -113,3 +113,48 @@ export function combine(existing, incoming) {
   }
   return next;
 }
+
+// Local suggestions remain in memory until the user approves them. Rules
+// take precedence, and unrecognized pages stay available for manual sorting.
+export function localDraft(records, tabs, prefs, t, rebuild = false) {
+  const { fixed, pending } = plan(
+    records,
+    tabs,
+    parseRules(prefs.localRules),
+    rebuild,
+  );
+  const topics = [
+    [
+      t("Development", "开发项目"),
+      /github\.com|gitlab\.com|stackoverflow\.com|developer\.|localhost|pull request|开发文档/i,
+    ],
+    [
+      t("Travel", "旅行计划"),
+      /airbnb\.|booking\.com|tripadvisor\.|expedia\.|amtrak\.com|google\.com\/maps|maps\.google\.|旅行|旅游|攻略|行程|航班|酒店|\b(hotel|flights?|vacation|itinerary)\b/i,
+    ],
+    [
+      t("Study", "学习资料"),
+      /coursera\.|arxiv\.|scholar\.google|udemy\.|学习|教程|课程|\b(tutorial|lecture|course)\b/i,
+    ],
+    [
+      t("Design", "设计灵感"),
+      /figma\.com|behance\.|dribbble\.|canva\.|设计|\bdesign\b/i,
+    ],
+    [
+      t("Work", "办公协作"),
+      /notion\.|docs\.google|drive\.google|calendar\.google|slack\.|office\.com|mail\.google|outlook\./i,
+    ],
+    [t("Shopping", "购物"), /amazon\.|ebay\.|taobao\.|购物|商品/i],
+    [t("Media", "影音"), /youtube\.|spotify\.|bilibili\.|netflix\./i],
+  ];
+  const buckets = bucket(pending, (p) => {
+    const url = new URL(p.url);
+    return topics.find(([, re]) =>
+      re.test(url.hostname + url.pathname + " " + p.title),
+    )?.[0];
+  });
+  const suggestions = [];
+  for (const [name, members] of buckets)
+    if (name) suggestions.push(mission(name, members));
+  return combine(fixed, suggestions);
+}

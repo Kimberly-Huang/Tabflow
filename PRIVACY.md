@@ -1,10 +1,11 @@
 # TabFlow 3.0 privacy notice
 
-TabFlow is a browser extension with no developer-operated backend, analytics or advertising. The dashboard uses bundled icons, local letter tiles and system fonts. It does not fetch page bodies, access browsing history or read your Chrome bookmarks.
+TabFlow is a browser extension with no developer-operated backend, analytics or advertising. The dashboard uses bundled icons, site icons from Chrome, local letter tiles and system fonts. It does not fetch page bodies, access browsing history or read your Chrome bookmarks.
 
 ## Permissions and local records
 
 - **tabs** lets the dashboard read open tab URLs, titles, IDs, window and tab status, focus pages, open links and close selected instances. The toolbar badge counts eligible web pages. Incognito is disabled.
+- **favicon** displays site icons using Chrome’s internal favicon service. TabFlow does not send URLs to a third-party icon service.
 - **tabGroups** allows TabFlow to name a native group you create.
 - **storage** holds preferences, grouping rules, mission membership, reading records and workspace snapshots. Saving a page, grouping or making a workspace can store its complete URL and title. The records may include private query strings. Settings also hold the configured model and endpoint.
 - **Optional host access** is requested for the selected provider when you test or send a request. Chrome grants access by host, potentially across paths and ports. Revoke it in Data & privacy or Chrome's extension controls.

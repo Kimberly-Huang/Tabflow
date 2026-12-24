@@ -9,8 +9,22 @@
   </head>
   <body>
     <header>
-      <div class="brand">
-        <img src="icons/icon48.png" alt="" width="31" height="31" />TabFlow
+      <div class="greeting">
+        <svg viewBox="0 0 52 44" class="sun" aria-hidden="true">
+          <path
+            d="M11 31a15 15 0 0 1 30 0"
+            fill="#edb472"
+            fill-opacity=".7"
+            stroke="none"
+          />
+          <path
+            d="M11 30A15 15 0 0 1 41 30M26 3v7M7 11l5 5m33-5-5 5M1 24l5 1m45-1-5 1M15 6l2 5m20-5-2 5M3 31h46M10 36h29m-18 5h11"
+          />
+        </svg>
+        <div>
+          <h1 id="greet"></h1>
+          <div id="date"></div>
+        </div>
       </div>
       <div id="finder">
         <input
@@ -22,18 +36,12 @@
       </div>
       <div id="tools"></div>
     </header>
-    <div class="shell">
-      <aside>
-        <nav id="nav"></nav>
-        <div id="rail"></div>
-      </aside>
-      <main>
-        <div id="intro"></div>
-        <div id="bar"></div>
-        <div id="notice"></div>
-        <div id="content" aria-busy="true"></div>
-      </main>
-    </div>
+    <main>
+      <nav id="bar"></nav>
+      <div id="notice"></div>
+      <div id="content" aria-busy="true"></div>
+    </main>
+    <footer id="shelf"></footer>
     <dialog id="modal" aria-labelledby="modalTitle"></dialog>
     <div id="toast" role="status" aria-live="polite" hidden></div>
     <script type="module" src="app.js"></script>

@@ -86,3 +86,56 @@ export function tile(text) {
   for (const ch of str) n = (n * 31 + ch.charCodeAt(0)) % 997;
   return el("span", "tile tone" + (n % 6), str[0]?.toUpperCase() || "•");
 }
+
+// Load icons only through Chrome's local favicon service. Never insert a
+// remote favicon URL supplied by a tab into the dashboard.
+export function favicon(page) {
+  const fallback = () => tile(new URL(page.url).hostname);
+  if (!chrome.runtime?.getURL) return fallback();
+  const url = new URL(chrome.runtime.getURL("/_favicon/"));
+  url.searchParams.set("pageUrl", page.url);
+  url.searchParams.set("size", "32");
+  const img = el("img", "favicon");
+  img.alt = "";
+  img.loading = "lazy";
+  img.onerror = () => img.replaceWith(fallback());
+  img.src = url.href;
+  return img;
+}
+
+const services = {
+  "github.com": "GitHub",
+  "docs.google.com": "Google Docs",
+  "drive.google.com": "Google Drive",
+  "mail.google.com": "Gmail",
+  "calendar.google.com": "Google Calendar",
+  "maps.google.com": "Google Maps",
+  "figma.com": "Figma",
+  "notion.so": "Notion",
+  "app.notion.com": "Notion",
+  "youtube.com": "YouTube",
+  "open.spotify.com": "Spotify",
+  "airbnb.com": "Airbnb",
+  "linkedin.com": "LinkedIn",
+  "chatgpt.com": "ChatGPT",
+  "google.com": "Google",
+  "x.com": "X",
+  "xiaohongshu.com": "小红书",
+  "reddit.com": "Reddit",
+};
+export function siteLabel(site) {
+  const key = site.replace(/^www\./, "");
+  return Object.hasOwn(services, key) ? services[key] : key;
+}
+export function illustration(index) {
+  const drawings = [
+    "M6 21 28 10l22 11-22 11ZM6 28l22 11 22-11M6 35l22 11 22-11M41 6v8m-4-4h8",
+    "M2 38 20 13l10 14 6-7 17 18ZM14 22l6 2 4-4M8 43h21m6 0h10M4 13h7M35 8a7 7 0 1 1 12 6",
+    "M27 16Q15 8 4 12v27q12-3 23 4 11-7 23-4V12q-12-4-23 4v27M10 20l11 2m-11 5 11 2m12-7 11-2m-11 9 11-2M27 3v5m-9-3 2 3m16-3-2 3",
+  ];
+  const art = icon("mission");
+  art.classList.add("art");
+  art.setAttribute("viewBox", "0 0 56 50");
+  art.firstChild.setAttribute("d", drawings[index % 3]);
+  return art;
+}

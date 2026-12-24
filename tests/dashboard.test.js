@@ -80,15 +80,15 @@ test("review exact duplicates, then undo", async () => {
   assert.equal(chrome.tabs.list.length, 17);
 });
 test("workspace snapshot and resume preview", async () => {
-  await click("Save set", "#content");
+  await click("Actions for github.com");
+  await click("Save as workspace", "dialog");
   await click("Save workspace", "dialog");
   assert.equal(chrome.storage.local.data.spaces.length, 1);
   assert.ok($("#content").textContent.includes("All open"));
 });
 test("manual edits survive reordering and cannot render as markup", async () => {
   await click("Organize");
-  await click("Use local groups", "dialog");
-  await click("Actions for github.com");
+  await click("Actions for Development");
   await click("Rename", "dialog");
   $("dialog input").value = "<b>My project</b>";
   await click("Save", "dialog");
@@ -96,6 +96,7 @@ test("manual edits survive reordering and cannot render as markup", async () => 
   assert.match($("#content").textContent, /My project/);
   await click("Actions for <b>My project</b>");
   await click("Dissolve mission · keep tabs", "dialog");
+  await click("Apply groups");
   await click("Actions for docs.google.com");
   await click("Review & close", "dialog");
   assert.ok($("dialog").textContent.includes("Research brief"));
@@ -126,7 +127,56 @@ test("AI preview and invalid data repair leave unknowns unassigned", async () =>
     };
   };
   await click("Organize");
+  await click("Grouping options", "#bar");
   await click("Send & organize", "dialog");
   assert.ok($("#content").textContent.includes("Unassigned"));
   assert.ok($("#content").textContent.includes("Project"));
+  await click("Cancel", "#tools");
+});
+test("canceling a regroup leaves the stored assignments and reading list intact", async () => {
+  const before = structuredClone(chrome.storage.local.data);
+  await click("Open tabs");
+  await click("Organize");
+  assert.ok($("#content .folder"));
+  await click("New mission", "#bar");
+  $("dialog input").click();
+  await click("Continue", "dialog");
+  await click("New mission", "dialog");
+  $("dialog input").value = "Draft only";
+  await click("Save", "dialog");
+  assert.match($("#content").textContent, /Draft only/);
+  await click("Cancel", "#tools");
+  assert.deepEqual(chrome.storage.local.data, before);
+  assert.ok($("#content .stack"));
+});
+test("recent search works without typing and keeps the keyboard in the input", async () => {
+  chrome.tabs.list[0].lastAccessed = Date.now();
+  chrome.tabs.list[1].lastAccessed = Date.now() - 60000;
+  const input = $("#search");
+  input.focus();
+  assert.ok($("#content .recent"));
+  const key = (k) =>
+    input.dispatchEvent(
+      new w.KeyboardEvent("keydown", { bubbles: true, key: k }),
+    );
+  key("ArrowDown");
+  assert.equal(document.activeElement, input);
+  key("Enter");
+  await wait();
+  assert.equal(chrome.tabs.focused, 2);
+  assert.ok($("#content .stack"));
+});
+test("a changed URL blocks a stale group preview", async () => {
+  const base = structuredClone(chrome.storage.local.data.records);
+  await click("Organize");
+  const p = chrome.tabs.list[0],
+    url = p.url;
+  p.url = "https://new.example/";
+  $("#tools .primary").click();
+  await wait();
+  assert.match($("#toast").textContent, /changed/);
+  assert.deepEqual(chrome.storage.local.data.records, base);
+  p.url = url;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await click("Cancel", "#tools");
 });

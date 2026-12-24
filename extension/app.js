@@ -1,4 +1,15 @@
-import { $, el, icon, tile, input, select, field, check } from "./ui.js";
+import {
+  $,
+  el,
+  icon,
+  favicon,
+  illustration,
+  siteLabel,
+  input,
+  select,
+  field,
+  check,
+} from "./ui.js";
 import {
   eligible,
   protectedTab,
@@ -22,7 +33,7 @@ import {
   erase,
   syncLibrary,
 } from "./store.js";
-import { reconcile, move } from "./missions.js";
+import { reconcile, move, localDraft, mission } from "./missions.js";
 import { showSettings } from "./settings.js";
 import { showOrganizer } from "./organizer.js";
 import { workspaceUI } from "./workspaces.js";
@@ -39,6 +50,10 @@ let prefs = {},
   order = "size",
   layout = "grid",
   query = "",
+  searching = false,
+  cursor = 0,
+  task = null,
+  draft = null,
   filter = "",
   selected = new Map(),
   expanded = new Set(),
@@ -286,10 +301,76 @@ async function update(key, old, value) {
   });
   await load();
 }
-async function edit(next, base = records) {
-  await update("records", base, next);
-  if (view !== "mission") navigate("mission");
-  else clearSelection();
+function working() {
+  return draft?.next ?? records;
+}
+function resetSearch() {
+  searching = false;
+  query = "";
+  cursor = 0;
+  $("search").value = "";
+  $("search").blur();
+}
+function leaveSearch() {
+  resetSearch();
+  clearSelection();
+}
+function navigate(to, mode = "") {
+  view = to;
+  filter = mode;
+  task = null;
+  scope = "all";
+  resetSearch();
+  expanded.clear();
+  clearSelection();
+}
+function clearSelection() {
+  selected.clear();
+  picking = false;
+  render();
+}
+function changeTask(id) {
+  task = id === task ? null : id;
+  filter = "";
+  resetSearch();
+  expanded.clear();
+  clearSelection();
+}
+function recent(a, b) {
+  return (b.lastAccessed || 0) - (a.lastAccessed || 0);
+}
+function preview(next, base = records, source = tabs) {
+  if (draft || JSON.stringify(base) !== JSON.stringify(records))
+    throw Error("changed");
+  draft = { base, next, source, previous: view, undo: null };
+  view = "mission";
+  resetSearch();
+  expanded.clear();
+  clearSelection();
+}
+function discard() {
+  activeJob?.abort();
+  view = draft.previous;
+  draft = null;
+  expanded.clear();
+  $("toast").hidden = true;
+  clearSelection();
+}
+async function applyPreview() {
+  const plan = draft;
+  const live = (await chrome.tabs.query({})).filter(eligible);
+  if (
+    plan !== draft ||
+    plan.source.length !== live.length ||
+    !plan.source.every((p) => live.some((q) => same(q, p)))
+  )
+    throw Error("changed");
+  await update("records", plan.base, plan.next);
+  draft = null;
+  navigate("tabs");
+  undoEdit(plan.next, plan.base);
+}
+function undoEdit(next, base) {
   toast(
     t("Missions updated", "已更新任务"),
     btn(t("Undo", "撤销"), "undo", async () => {
@@ -298,183 +379,172 @@ async function edit(next, base = records) {
     }),
   );
 }
-function clearSelection() {
-  selected.clear();
-  picking = false;
-  render();
-}
-function navigate(to, mode = "") {
-  view = to;
-  filter = mode;
-  query = "";
-  $("search").value = "";
-  scope = "all";
-  expanded.clear();
-  clearSelection();
-}
-function render() {
-  document.documentElement.lang = lang() === "zh" ? "zh-CN" : "en";
-  document.documentElement.dataset.theme =
-    prefs.theme === "system" || !prefs.theme
-      ? theme.matches
-        ? "dark"
-        : "light"
-      : prefs.theme;
-  const labels = names(),
-    { groups, free } = reconcile(records, tabs);
-  const stats = {
-    tabs: tabs.length,
-    mission: groups.length,
-    spaces: spaces.length,
-    book: saved.filter((r) => !r.completed).length,
-    archive: saved.filter((r) => r.completed).length,
-  };
-  $("search").placeholder = t(
-    "Search tabs, missions and saved pages",
-    "搜索标签、任务和收藏页面",
-  );
-  $("search").setAttribute("aria-label", $("search").placeholder);
-  $("nav").replaceChildren(
-    ...Object.entries(labels).map(([id, name]) => {
-      const b = btn(
-        name,
-        id,
-        () => navigate(id),
-        !query && id === view ? "active" : "",
-      );
-      b.append(el("small", "", String(stats[id])));
-      if (!query && view === id) b.setAttribute("aria-current", "page");
-      return b;
-    }),
-  );
-  $("rail").replaceChildren(
-    btn(t("New workspace", "新建工作集"), "plus", () =>
-      saveSpace(tabs.filter((t) => t.windowId === current)),
-    ),
-    el("p", "muted", t("TabFlow 3.0 · Local first", "TabFlow 3.0 · 本地优先")),
-  );
-  $("tools").replaceChildren(
-    activeJob
-      ? btn(
-          t("Cancel AI", "取消 AI"),
-          "close",
-          () => activeJob.abort(),
-          "outline",
-        )
-      : btn(t("Organize", "整理标签"), "ai", () => organizer(), "primary"),
-    ib(t("Settings", "设置"), "settings", settings),
-  );
-  const scoped =
-    scope === "all" ? tabs : tabs.filter((t) => String(t.windowId) === scope);
-  const dupes = copies(scoped, current),
-    extra = dupes.reduce((n, g) => n + g.length - 1, 0);
-  const visible =
-    filter === "dupes"
-      ? dupes.flat()
-      : filter === "pinned"
-        ? scoped.filter((t) => t.pinned)
-        : scoped;
-  const date = new Intl.DateTimeFormat(lang() === "zh" ? "zh-CN" : "en", {
-    weekday: "long",
-    month: "long",
-    day: "numeric",
-  }).format(new Date());
-  const subtitle = {
-    tabs:
-      count(visible.length, "tab", "个标签") +
-      " · " +
-      count(new Set(visible.map((t) => t.windowId)).size, "window", "个窗口"),
-    mission:
-      count(groups.length, "mission", "项任务") +
-      " · " +
-      t(free.length + " unassigned", free.length + " 个待整理"),
-    spaces: t(
-      "Resume a set of pages without opening duplicates.",
-      "继续之前的工作，仅补开缺少的页面。",
-    ),
-    book: t("Pages you set aside for later.", "留给以后阅读的页面。"),
-    archive: t("Pages marked as read.", "已完成阅读的页面。"),
-  };
-  $("intro").replaceChildren(
-    el("div", "eyebrow", date),
-    el("h1", "", query ? t("Search results", "搜索结果") : labels[view]),
-    el(
-      "p",
-      "",
-      query
-        ? t("Across all windows and collections", "所有窗口与收藏")
-        : subtitle[view],
-    ),
-  );
-  const bar = $("bar"),
-    notice = $("notice"),
-    content = $("content");
-  bar.replaceChildren();
-  notice.replaceChildren();
-  content.replaceChildren();
-  content.setAttribute("aria-busy", "false");
-  content.className = query ? "list" : layout;
-  if (query) {
-    searchResults();
+async function edit(next, base = working()) {
+  if (draft) {
+    if (base !== draft.next) throw Error("changed");
+    draft.undo = base;
+    draft.next = next;
+    clearSelection();
     return;
   }
-  if (view === "tabs") {
-    if (prefs.legacy)
-      notice.append(
-        el(
-          "div",
-          "banner warn flex",
-          icon("lock"),
+  await update("records", base, next);
+  clearSelection();
+  undoEdit(next, base);
+}
+function folderColor(box, i) {
+  box.classList.add("folder" + (i % 3));
+  return box;
+}
+function dropTarget(box, g) {
+  box.ondragover = (e) => {
+    if (dragged) {
+      e.preventDefault();
+      box.classList.add("over");
+    }
+  };
+  box.ondragleave = (e) => {
+    if (!box.contains(e.relatedTarget)) box.classList.remove("over");
+  };
+  box.ondrop = (e) => {
+    e.preventDefault();
+    box.classList.remove("over");
+    const p = dragged;
+    dragged = null;
+    if (!p || g.tabs.some((q) => q.id === p.id)) return;
+    if (
+      !same(
+        tabs.find((t) => t.id === p.id),
+        p,
+      )
+    )
+      return fail(Error("changed"));
+    try {
+      const base = working();
+      const from = g.suggested
+        ? [...base, mission(g.name, g.tabs, false, g.id)]
+        : base;
+      edit(move(from, tabs, [p.id], g.id), base).catch(fail);
+    } catch (error) {
+      fail(error);
+    }
+  };
+  return box;
+}
+function folders(groups) {
+  const nav = el("div", "folders");
+  const chip = (g, i) => {
+    const b = folderColor(
+      btn(
+        g.name,
+        "spaces",
+        () => changeTask(g.id),
+        task === g.id ? "active" : "",
+      ),
+      i,
+    );
+    b.lastChild.replaceWith(el("span", "clip", g.name));
+    b.append(el("small", "", String(g.tabs.length)));
+    b.setAttribute("aria-pressed", String(g.id === task));
+    b.title =
+      g.name +
+      " · " +
+      count(g.tabs.length, "tab", "个标签") +
+      (g.suggested ? t(" · Suggested", " · 建议分组") : "");
+    return dropTarget(b, g);
+  };
+  const shown = groups.slice(0, 3);
+  const active = groups.find((g) => g.id === task);
+  if (active && !shown.includes(active)) shown[2] = active;
+  nav.append(...shown.map((g) => chip(g, groups.indexOf(g))));
+  if (groups.length > 3)
+    nav.append(
+      btn("+" + (groups.length - 3), null, () =>
+        modal(
+          names().mission,
           el(
-            "strong",
-            "",
-            t(
-              "Check your migrated 2.0 data. Old keys may still be in Chrome Sync.",
-              "请核对 2.0 迁移结果，旧密钥可能仍留在 Chrome 同步中。",
+            "div",
+            "menu scroll",
+            ...groups.map((g) =>
+              btn(g.name, "spaces", () => {
+                dialog.close();
+                changeTask(g.id);
+              }),
             ),
           ),
-          btn(
-            t("Data & privacy", "数据与隐私"),
-            null,
-            async () => {
-              await settings();
-              const details = dialog.querySelector("details");
-              details.open = true;
-              details.scrollIntoView();
-            },
-            "outline",
-          ),
         ),
-      );
-    if (extraBoards.length)
-      notice.append(
+      ),
+    );
+  return nav;
+}
+function folderHeader(group, rows, i) {
+  const header = folderColor(
+    el(
+      "div",
+      "task-head flex",
+      illustration(i),
+      el(
+        "div",
+        "caption",
+        el("h3", "", group.name),
         el(
-          "div",
-          "banner flex",
-          icon("tabs"),
-          el(
-            "strong",
-            "",
-            t(
-              "Other TabFlow pages in this window",
-              "该窗口中的其他 TabFlow 页面",
-            ) +
-              " · " +
-              extraBoards.length,
-          ),
-          btn(
-            t("Review", "核对"),
-            "right",
-            () => reviewBoards(extraBoards),
-            "outline",
-          ),
+          "small",
+          "",
+          count(rows.length, "tab", "个标签") +
+            " · " +
+            count(bucket(rows, host).size, "site", "个网站") +
+            (group.suggested ? t(" · Suggested", " · 建议分组") : ""),
         ),
-      );
-    bar.append(
+      ),
+    ),
+    i,
+  );
+  if (rows.length)
+    header.append(
+      btn(
+        t("Save set", "保存工作集"),
+        "spaces",
+        () => saveSpace(rows, group.name),
+        "outline",
+      ),
+      ib(t("Mission actions", "任务操作"), "more", () =>
+        groupMenu(group.name, rows, group.suggested ? null : group),
+      ),
+    );
+  header.append(
+    ib(t("Exit mission", "退出任务"), "close", () => changeTask(null)),
+  );
+  return header;
+}
+function visibleGroups() {
+  const { groups, free } = reconcile(working(), tabs);
+  if (!draft && !groups.length && free.length) {
+    const suggested = localDraft([], tabs, prefs, t);
+    return {
+      groups: reconcile(suggested, tabs).groups.map((g) => ({
+        ...g,
+        id: "suggestion-" + g.name,
+        suggested: true,
+      })),
+      free,
+    };
+  }
+  return { groups, free };
+}
+function toolbar(visible) {
+  const opts = el("div", "flex ops");
+  if (filter || layout === "list")
+    opts.append(
+      btn(t("Reset view", "恢复卡片"), "grid", async () => {
+        filter = "";
+        await setLayout("grid");
+      }),
+    );
+  if (windows.length > 1)
+    opts.append(
       select(
         t("Window", "窗口"),
         [
-          ["all", t("All windows", "所有窗口")],
+          ["all", t("All windows", "全部窗口")],
           ...windows.map((id) => [
             String(id),
             windowName(id) + (id === current ? t(" · Current", " · 当前") : ""),
@@ -486,193 +556,276 @@ function render() {
           clearSelection();
         },
       ),
-      select(
-        t("Filter", "筛选"),
-        [
-          ["", t("All tabs", "全部标签")],
-          ["dupes", t("Duplicates", "重复标签")],
-          ["pinned", t("Pinned", "已固定")],
-        ],
-        filter,
-        (v) => {
-          filter = v;
-          clearSelection();
-        },
-      ),
-      select(
-        t("Order", "排序"),
-        [
-          ["size", t("Most tabs", "数量优先")],
-          ["recent", t("Recent", "最近使用")],
-          ["name", t("Site A–Z", "域名排序")],
-        ],
-        order,
-        (v) => {
-          order = v;
-          render();
-        },
-      ),
     );
-    if (extra && filter !== "pinned")
-      notice.append(
-        el(
-          "div",
-          "banner flex",
-          icon("duplicate"),
-          el(
-            "strong",
-            "",
-            t(
-              extra +
-                " extra " +
-                (extra === 1 ? "copy" : "copies") +
-                " across " +
-                dupes.length +
-                (dupes.length === 1 ? " URL" : " URLs"),
-              extra + " 个重复标签，涉及 " + dupes.length + " 个网址",
-            ),
-          ),
-          btn(
-            t("Review", "核对重复项"),
-            "right",
-            () => review(dupes.flat(), true),
-            "outline",
-          ),
-        ),
-      );
-  }
-  if (["tabs", "mission"].includes(view)) {
-    if (tabs.length)
-      bar.append(
-        btn(
-          picking ? t("Done", "完成") : t("Select", "多选"),
-          "check",
-          () => {
-            picking ? clearSelection() : ((picking = true), render());
-          },
-          "push " + (picking ? "done" : "outline"),
-        ),
-      );
-    if (view === "tabs" && visible.length)
-      bar.append(
-        ib(
-          t("More actions", "更多操作"),
-          "more",
-          () => listActions(visible),
-          "outline",
-        ),
-      );
-    if (view === "mission")
-      bar.append(
-        btn(
-          t("New mission", "新建任务"),
-          "plus",
-          () => chooseTabs(),
-          "outline",
-        ),
-      );
-  } else if (view === "spaces")
-    bar.append(
-      btn(
-        t("New workspace", "新建工作集"),
-        "plus",
-        () => saveSpace(tabs),
-        "outline",
-      ),
+  if (visible.length)
+    opts.append(
+      btn(t("Select", "多选"), "check", () => {
+        picking = true;
+        render();
+      }),
     );
-  else if (view === "archive" && stats.archive)
-    bar.append(
-      btn(
-        t("Clear archive", "清空归档"),
-        "trash",
-        () =>
-          confirmBox(
-            t("Clear archive?", "清空归档？"),
-            t("This deletes all archived links.", "将删除所有已归档的链接。"),
-            async () => {
-              for (const r of saved.filter((s) => s.completed))
-                await erase(r, prefs.sync);
-            },
-          ),
-        "outline danger",
-      ),
-    );
-  bar.append(
+  opts.append(
+    ib(t("More actions", "更多操作"), "more", () => listActions(visible)),
+  );
+  return opts;
+}
+function selectionBar(list) {
+  const picked = [...selected.values()];
+  const bar = el(
+    "div",
+    "flex selection",
+    ib(t("Done", "完成"), "close", clearSelection),
     el(
-      "div",
-      "pair" + (!["tabs", "mission"].includes(view) ? " push" : ""),
-      ...["grid", "list"].map((id) =>
-        ib(
-          id === "grid" ? t("Grid", "网格") : t("List", "列表"),
-          id,
-          async () => {
-            layout = id;
-            render();
-            await local.set({ prefs: { ...prefs, layout } });
-          },
-          layout === id ? "active" : "",
-        ),
-      ),
+      "strong",
+      "",
+      t(picked.length + " selected", "已选 " + picked.length + " 项"),
+    ),
+    btn(
+      picked.length === list.length
+        ? t("Clear all", "取消全选")
+        : t("Select all", "全选"),
+      null,
+      () => {
+        if (picked.length === list.length) selected.clear();
+        else for (const p of list) selected.set(p.id, p);
+        render();
+      },
     ),
   );
-  if (picking)
-    notice.prepend(
-      el(
-        "div",
-        "banner flex",
-        el(
-          "strong",
-          "",
-          t(selected.size + " selected", "已选 " + selected.size + " 项"),
-        ),
-        btn(t("Select all", "全选"), null, () => {
-          (view === "tabs" ? visible : tabs).forEach((t) =>
-            selected.set(t.id, t),
-          );
+  if (picked.length)
+    bar.append(
+      btn(t("Move", "移动"), "move", () => moveTo(picked), "push"),
+      btn(t("Save set", "保存工作集"), "spaces", () => saveSpace(picked)),
+      btn(t("Read later", "稍后阅读"), "book", () => saveMany(picked)),
+      btn(t("Save and close", "保存并关闭"), "archive", () =>
+        review(picked, false, true),
+      ),
+      btn(t("Close", "关闭"), "close", () => review(picked), "danger"),
+    );
+  return bar;
+}
+function render() {
+  document.documentElement.lang = lang() === "zh" ? "zh-CN" : "en";
+  document.documentElement.dataset.theme =
+    !prefs.theme || prefs.theme === "system"
+      ? theme.matches
+        ? "dark"
+        : "light"
+      : prefs.theme;
+  const labels = names(),
+    now = new Date(),
+    h = now.getHours(),
+    lib = saved.filter((r) => !r.completed);
+  const { groups, free } = visibleGroups();
+  const scoped =
+    scope === "all" ? tabs : tabs.filter((p) => String(p.windowId) === scope);
+  const group = groups.find((g) => g.id === task);
+  if (!group && !draft) task = null;
+  const subset = group ? scoped.filter((p) => group.tabs.includes(p)) : scoped;
+  const visible =
+    filter === "dupes"
+      ? copies(subset, current).flat()
+      : filter === "pinned"
+        ? subset.filter((p) => p.pinned)
+        : subset;
+  $("greet").textContent = draft
+    ? t("Organize", "智能整理")
+    : h < 12
+      ? t("Good morning", "早上好")
+      : h < 18
+        ? t("Good afternoon", "下午好")
+        : t("Good evening", "晚上好");
+  $("date").textContent = draft
+    ? t("Preview · No tabs will close", "整理预览 · 不会关闭标签")
+    : new Intl.DateTimeFormat(lang() === "zh" ? "zh-CN" : "en", {
+        weekday: "long",
+        month: "long",
+        day: "numeric",
+      }).format(now);
+  $("finder").hidden = !!draft;
+  $("search").placeholder = t(
+    "Search tabs or see recent pages",
+    "搜索标签或查看最近访问",
+  );
+  $("search").setAttribute("aria-label", $("search").placeholder);
+  $("finder").querySelector("kbd").hidden = searching;
+  const tools = $("tools"),
+    bar = $("bar"),
+    notice = $("notice"),
+    content = $("content"),
+    shelf = $("shelf");
+  for (const area of [tools, bar, notice, content, shelf])
+    area.replaceChildren();
+  content.setAttribute("aria-busy", "false");
+  content.className = layout;
+  shelf.hidden = !!draft;
+  if (draft) {
+    tools.append(
+      btn(t("Cancel", "取消"), null, discard),
+      activeJob
+        ? btn(t("Cancel AI", "取消 AI"), "close", () => activeJob.abort())
+        : btn(t("Apply groups", "应用分组"), "check", applyPreview, "primary"),
+    );
+    if (draft.undo)
+      tools.prepend(
+        ib(t("Undo last edit", "撤销上一步"), "undo", () => {
+          draft.next = draft.undo;
+          draft.undo = null;
           render();
         }),
-        ...(selected.size
-          ? [
-              btn(t("Move", "移动"), "move", () =>
-                moveTo([...selected.values()]),
-              ),
-              btn(t("Save set", "保存工作集"), "spaces", () =>
-                saveSpace([...selected.values()]),
-              ),
-              btn(
-                t("Close", "关闭"),
-                "close",
-                () => review([...selected.values()]),
-                "danger",
-              ),
-            ]
-          : []),
+      );
+    bar.append(
+      el("h2", "", labels.mission),
+      el(
+        "small",
+        "",
+        count(tabs.length, "tab", "个标签") +
+          " · " +
+          t("Drag or click to move", "拖动或点击标签调整分组"),
       ),
+      el("span", "rule"),
+      btn(t("New mission", "新建任务"), "plus", () => chooseTabs(), "outline"),
+      btn(t("Grouping options", "整理选项"), "ai", () => organizer()),
     );
-  if (view === "tabs") {
-    const bySite = [...bucket(visible, host)];
-    if (order === "recent")
-      for (const [, list] of bySite)
-        list.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
-    bySite.sort(([a, x], [b, y]) =>
-      order === "name"
-        ? a.localeCompare(b)
-        : order === "recent"
-          ? (y[0].lastAccessed || 0) - (x[0].lastAccessed || 0)
-          : y.length - x.length || a.localeCompare(b),
-    );
-    for (const [site, list] of bySite) content.append(card(site, list));
-  } else if (view === "mission") {
-    for (const g of groups) content.append(card(g.name, g.tabs, g));
+    content.className = "grid previews";
+    for (const [i, g] of groups.entries())
+      content.append(card(g.name, g.tabs, g, i));
     if (free.length)
-      content.append(card(t("Unassigned", "待整理"), free, { id: "free" }));
-  } else if (view === "spaces") {
-    for (const s of spaces) content.append(spaceCard(s));
-  } else
-    for (const s of saved.filter((s) => !!s.completed === (view === "archive")))
-      content.append(el("div", "card", savedRow(s)));
+      content.append(
+        card(t("Unassigned", "待整理"), free, { id: "free" }, groups.length),
+      );
+    if (!content.children.length) empty();
+    return;
+  }
+  tools.append(
+    activeJob
+      ? btn(
+          t("Cancel AI", "取消 AI"),
+          "close",
+          () => activeJob.abort(),
+          "outline",
+        )
+      : btn(
+          t("Organize", "智能整理"),
+          "ai",
+          async () => {
+            await load();
+            if (!draft) preview(localDraft(records, tabs, prefs, t));
+          },
+          "primary",
+        ),
+    ib(t("Settings", "设置"), "settings", settings),
+  );
+  shelf.append(
+    btn(labels.book, "book", () => navigate("book"), "subtle"),
+    el("small", "", String(lib.length)),
+    ...lib.slice(0, 2).map((p) => {
+      const b = btn(title(p), null, () => openLink(p.url), "pill");
+      b.replaceChildren(favicon(p), el("span", "clip", title(p)));
+      return b;
+    }),
+    btn(labels.spaces, "spaces", () => navigate("spaces"), "push"),
+    el("small", "", String(spaces.length)),
+  );
+  if (prefs.legacy)
+    shelf.append(
+      btn(t("Check 2.0 data", "核对 2.0 数据"), "lock", settings, "danger"),
+    );
+  if (searching) {
+    searchResults(groups);
+    return;
+  }
+  const home = btn(labels.tabs, null, () => navigate("tabs"), "home");
+  home.append(el("em", "qty", String(scoped.length)));
+  if (view === "tabs") {
+    if (picking) bar.append(selectionBar(visible));
+    else {
+      bar.append(home, folders(groups), el("span", "rule"), toolbar(visible));
+      if (group)
+        notice.append(folderHeader(group, visible, groups.indexOf(group)));
+    }
+    if (layout === "list") recentList([...visible].sort(recent));
+    else {
+      const sites = [...bucket(visible, host)];
+      if (order === "recent") for (const [, list] of sites) list.sort(recent);
+      sites.sort(([a, x], [b, y]) =>
+        order === "name"
+          ? a.localeCompare(b)
+          : order === "recent"
+            ? recent(x[0], y[0])
+            : y.length - x.length || a.localeCompare(b),
+      );
+      const columns = Math.min(
+        sites.length,
+        document.documentElement.clientWidth >= 1340
+          ? 4
+          : document.documentElement.clientWidth >= 930
+            ? 3
+            : document.documentElement.clientWidth >= 620
+              ? 2
+              : 1,
+      );
+      const stacks = Array.from({ length: columns }, () => ({
+        node: el("div", "stack"),
+        height: 0,
+      }));
+      for (const [site, list] of sites) {
+        const stack = stacks.reduce((a, b) => (a.height <= b.height ? a : b));
+        stack.node.append(card(site, list));
+        stack.height +=
+          2 + Math.min(expanded.has(site) ? Infinity : 6, list.length);
+      }
+      content.style.setProperty("--cols", columns || 1);
+      content.append(...stacks.map((c) => c.node));
+    }
+  } else {
+    bar.append(
+      home,
+      el("span", "divider"),
+      el("h2", "", labels[view]),
+      el("span", "rule"),
+    );
+    if (view === "spaces") {
+      bar.append(
+        btn(
+          t("New workspace", "新建工作集"),
+          "plus",
+          () => saveSpace(tabs),
+          "outline",
+        ),
+      );
+      for (const s of spaces) content.append(spaceCard(s));
+    } else {
+      const archive = view === "archive";
+      if (!archive)
+        bar.append(btn(labels.archive, "archive", () => navigate("archive")));
+      else if (saved.some((r) => r.completed))
+        bar.append(
+          btn(
+            t("Clear archive", "清空归档"),
+            "trash",
+            () =>
+              confirmBox(
+                t("Clear archive?", "清空归档？"),
+                t(
+                  "This deletes all archived links.",
+                  "将删除所有已归档的链接。",
+                ),
+                async () => {
+                  for (const r of saved.filter((s) => s.completed))
+                    await erase(r, prefs.sync);
+                },
+              ),
+            "danger",
+          ),
+        );
+      for (const s of saved.filter((s) => !!s.completed === archive))
+        content.append(el("div", "card", savedRow(s)));
+    }
+  }
   if (!content.children.length) empty();
 }
+
 function empty() {
   const info = {
     tabs: t(
@@ -731,137 +884,226 @@ function empty() {
     ),
   );
 }
-function searchResults() {
-  const { groups } = reconcile(records, tabs);
+function searchResults(groups) {
   const matching = new Set(
     groups
       .filter((g) => matches(g.name))
-      .flatMap((g) => g.tabs.map((t) => t.id)),
+      .flatMap((g) => g.tabs.map((p) => p.id)),
   );
-  const results = tabs.filter(
-    (t) => matches(t.title, t.url) || matching.has(t.id),
-  );
-  const add = (name, rows) => {
-    if (rows.length)
-      $("content").append(
-        el(
-          "div",
-          "card",
-          el(
-            "div",
-            "group-head",
-            el("h3", "", name),
-            el("small", "", String(rows.length)),
-          ),
-          ...rows,
+  const list = tabs
+    .filter((p) => matches(p.title, p.url) || matching.has(p.id))
+    .sort(recent);
+  const bar = $("bar"),
+    content = $("content");
+  content.className = "results";
+  if (picking) bar.append(selectionBar(list));
+  else {
+    bar.append(
+      el(
+        "h2",
+        "",
+        query
+          ? t("Search results", "搜索结果")
+          : t("Recently used", "最近访问"),
+      ),
+      el("em", "qty", String(list.length)),
+      el("span", "rule"),
+      el("small", "hint", t("↑ ↓ Choose   ↵ Switch", "↑ ↓ 选择　↵ 切换")),
+    );
+    if (list.length)
+      bar.append(
+        btn(t("Select", "多选"), "check", () => {
+          picking = true;
+          render();
+        }),
+      );
+    bar.append(btn(t("Back to cards", "返回卡片"), "undo", leaveSearch));
+  }
+  if (list.length) recentList(list);
+  if (query && !picking) {
+    for (const g of groups.filter((g) => matches(g.name)))
+      content.append(
+        btn(
+          g.name,
+          "spaces",
+          () => {
+            task = null;
+            view = "tabs";
+            scope = "all";
+            changeTask(g.id);
+          },
+          "outline",
         ),
       );
-  };
-  add(
-    names().tabs,
-    results.map((p) => tabRow(p, true)),
-  );
-  for (const id of ["book", "archive"])
-    add(
-      names()[id],
-      saved
-        .filter(
-          (s) =>
-            !!s.completed === (id === "archive") && matches(s.title, s.url),
-        )
-        .map(savedRow),
-    );
-  for (const s of spaces.filter((s) =>
-    matches(s.name, s.note, ...s.pages.map((p) => p.title + " " + p.url)),
-  ))
-    $("content").append(spaceCard(s));
-  if (!$("content").children.length) empty();
+    for (const id of ["book", "archive"]) {
+      const rows = saved.filter(
+        (p) => !!p.completed === (id === "archive") && matches(p.title, p.url),
+      );
+      if (rows.length)
+        content.append(
+          el(
+            "section",
+            "card",
+            el("h3", "group-head", names()[id]),
+            ...rows.map(savedRow),
+          ),
+        );
+    }
+    for (const s of spaces.filter((s) =>
+      matches(s.name, s.note, ...s.pages.map((p) => p.title + " " + p.url)),
+    ))
+      content.append(spaceCard(s));
+  }
+  if (!content.children.length) empty();
+  markCursor();
 }
-function card(name, list, g) {
-  const real = g && g.id !== "free";
-  const key = g?.id || name;
-  const box = el("section", "card");
-  const label = el("h3", "", g ? name : name.replace(/^www\./, ""));
-  const n = new Set(list.map((t) => t.windowId)).size;
-  const desc =
-    count(list.length, "tab", "个标签") +
-    (n > 1 ? " · " + count(n, "window", "个窗口") : "");
-  box.append(
+function markCursor() {
+  const rows = [...$("content").querySelectorAll(".jump")];
+  if (cursor >= rows.length) cursor = 0;
+  rows.forEach((r, i) =>
+    r.closest(".row")?.classList.toggle("highlight", cursor === i && !picking),
+  );
+}
+function recentList(rows) {
+  if (!rows.length) return;
+  const mid = Math.ceil(rows.length / 2);
+  $("content").append(
     el(
       "div",
-      "group-head",
-      g ? el("span", "tile", icon(g.locked ? "lock" : "mission")) : tile(name),
-      el("div", "", label, el("small", "", desc)),
-      ib(
-        t("Actions for ", "更多操作 ") + name,
-        "more",
-        () => groupMenu(name, list, real ? g : null),
-        "push",
+      "recent",
+      ...[rows.slice(0, mid), rows.slice(mid)].map((list) =>
+        el("div", "", ...list.map((p) => tabRow(p, "time"))),
       ),
     ),
   );
-  const limit = expanded.has(key) ? list.length : layout === "list" ? 12 : 6;
+}
+function card(name, list, g, i = 0) {
+  const real = g && g.id !== "free",
+    key = g?.id || name;
+  const box = el("section", "card");
+  const label = el("h3", "clip", g ? name : siteLabel(name));
+  label.title = name;
+  const duplicateRows = copies(list, current).flat();
+  const head = el("div", "group-head");
+  if (g) {
+    folderColor(box, i);
+    box.classList.add("folder");
+    head.append(
+      el(
+        "div",
+        "caption",
+        label,
+        el(
+          "small",
+          "",
+          count(list.length, "tab", "个标签") +
+            " · " +
+            count(bucket(list, host).size, "site", "个网站"),
+        ),
+      ),
+      illustration(i),
+    );
+    if (real) {
+      head.append(
+        ib(t("Actions for ", "更多操作 ") + name, "more", () =>
+          groupMenu(name, list, g),
+        ),
+      );
+      dropTarget(box, g);
+    }
+  } else {
+    head.append(
+      favicon(list[0]),
+      label,
+      el("em", "qty", String(list.length)),
+      el("span", "push"),
+    );
+    if (duplicateRows.length) {
+      box.classList.add("duplicates");
+      const reviewBtn = btn(
+        t("Review", "核对重复项"),
+        "duplicate",
+        () => review(duplicateRows, true),
+        "flag",
+      );
+      reviewBtn.lastChild.textContent = t("Duplicate", "重复");
+      head.append(reviewBtn);
+    }
+    head.append(
+      ib(t("Actions for ", "更多操作 ") + name, "more", () =>
+        groupMenu(name, list),
+      ),
+    );
+  }
+  box.append(head);
+  const limit = expanded.has(key) || draft ? list.length : 6;
   for (const p of list.slice(0, limit))
-    box.append(tabRow(p, g ? true : n > 1 ? "window" : false));
-  const foot = el("div", "foot");
+    box.append(tabRow(p, duplicateRows.includes(p) ? "window" : ""));
   if (list.length > limit)
-    foot.append(
+    box.append(
       btn(
         t(
           "Show " + (list.length - limit) + " more",
           "再显示 " + (list.length - limit) + " 项",
         ),
-        null,
+        "plus",
         () => {
           expanded.add(key);
           render();
         },
-        "subtle",
+        "expand",
       ),
     );
-  else
-    foot.append(
+  if (real)
+    box.append(
       btn(
-        t("Save set", "保存工作集"),
-        "spaces",
-        () => saveSpace(list, name),
-        "subtle",
+        g.locked ? t("Unlock", "解除锁定") : t("Lock mission", "锁定任务"),
+        g.locked ? "check" : "lock",
+        () =>
+          edit(
+            working().map((r) =>
+              r.id === g.id ? { ...r, locked: !r.locked } : r,
+            ),
+          ),
+        "expand",
       ),
     );
-  foot.append(
-    btn(t("Review & close", "核对并关闭"), null, () => review(list), "muted"),
-  );
-  box.append(foot);
-  if (real) {
-    box.ondragover = (e) => {
-      if (dragged) {
-        e.preventDefault();
-        box.classList.add("over");
-      }
-    };
-    box.ondragleave = () => box.classList.remove("over");
-    box.ondrop = (e) => {
-      e.preventDefault();
-      box.classList.remove("over");
-      if (dragged) edit(move(records, tabs, [dragged.id], g.id)).catch(fail);
-      dragged = null;
-    };
-  }
   return box;
 }
+function age(p) {
+  if (!p.lastAccessed) return windowName(p.windowId);
+  const m = Math.max(0, Math.floor((Date.now() - p.lastAccessed) / 60000));
+  if (m < 1) return t("Just now", "刚刚");
+  const unit = m < 60 ? "minute" : m < 1440 ? "hour" : "day";
+  return new Intl.RelativeTimeFormat(lang(), { style: "short" }).format(
+    -Math.floor(m / (m < 60 ? 1 : m < 1440 ? 60 : 1440)),
+    unit,
+  );
+}
 function tabRow(p, details) {
-  const jump = btn(title(p), null, () => focus(p), "jump");
-  jump.title = title(p) + " · " + host(p) + " · " + windowName(p.windowId);
-  if (details)
-    jump.append(
-      el(
-        "small",
-        "",
-        (details === "window" ? "" : host(p) + " · ") + windowName(p.windowId),
-      ),
-    );
   const row = el("div", "row");
-  if (picking && !query) {
+  const jump = btn(
+    title(p),
+    null,
+    async () => {
+      if (draft) return moveTo([p]);
+      if (picking) {
+        row.querySelector("input").click();
+        return;
+      }
+      await focus(p);
+      if (searching) leaveSearch();
+    },
+    "jump",
+  );
+  jump.title = title(p) + " · " + host(p) + " · " + windowName(p.windowId);
+  jump.replaceChildren(favicon(p), el("span", "clip", title(p)));
+  if (p.pinned || p.audible) jump.append(icon(p.pinned ? "pin" : "sound"));
+  if (details && !draft)
+    jump.append(
+      el("small", "push", details === "time" ? age(p) : windowName(p.windowId)),
+    );
+  if (picking) {
     const choice = input("", "checkbox");
     choice.dataset.instance = String(p.id);
     choice.checked = selected.has(p.id);
@@ -873,34 +1115,61 @@ function tabRow(p, details) {
         .querySelector('[data-instance="' + p.id + '"]')
         ?.focus({ preventScroll: true });
     };
-    row.append(choice);
-  } else if (details === true) row.append(tile(host(p)));
-  if (p.pinned || p.audible) {
-    const mark = icon(p.pinned ? "pin" : "sound");
-    mark.classList.add("ind");
-    row.append(mark);
+    row.classList.toggle("highlight", choice.checked);
+    row.append(choice, jump);
+    return row;
   }
-  row.append(
-    jump,
-    ib(t("Save for later · ", "仅保存 · ") + title(p), "book", () =>
-      saveOne(p, false),
-    ),
-    ib(t("Tab options · ", "标签操作 · ") + title(p), "more", () => tabMenu(p)),
-  );
-  if (!protectedTab(p))
-    row.append(
-      ib(t("Close · ", "关闭 · ") + title(p), "close", () => removePages([p])),
+  row.append(jump);
+  if (draft) {
+    if (
+      !draft.base.some((r) =>
+        r.pages.some((page) => page.tabId === p.id && page.url === p.url),
+      )
+    )
+      jump.append(el("small", "fresh", t("New", "新")));
+    row.append(ib(t("Move to mission", "移至任务"), "move", () => moveTo([p])));
+  } else {
+    const existing = saved.find((s) => s.url === p.url && !s.completed);
+    const bookmark = ib(
+      (existing
+        ? t("Saved · ", "已保存 · ")
+        : t("Save for later · ", "仅保存 · ")) + title(p),
+      "book",
+      () => (existing ? navigate("book") : saveOne(p, false)),
+      existing ? "saved" : "",
     );
-  if (view === "mission") {
+    const tools = el(
+      "div",
+      "row-actions",
+      bookmark,
+      ib(t("Tab options · ", "标签操作 · ") + title(p), "more", () =>
+        tabMenu(p),
+      ),
+    );
+    if (!protectedTab(p))
+      tools.append(
+        ib(
+          t("Close · ", "关闭 · ") + title(p),
+          "close",
+          () => removePages([p]),
+          "danger",
+        ),
+      );
+    row.append(tools);
+  }
+  if (!searching) {
     row.draggable = true;
     row.ondragstart = (e) => {
       dragged = p;
       e.dataTransfer.setData("text/plain", String(p.id));
     };
-    row.ondragend = () => (dragged = null);
+    row.ondragend = () => {
+      dragged = null;
+    };
   }
   return row;
 }
+
 function savedRow(s) {
   const link = btn(title(s), null, () => openLink(s.url), "jump");
   link.append(el("small", "", host(s)));
@@ -908,7 +1177,7 @@ function savedRow(s) {
   return el(
     "div",
     "row",
-    tile(host(s)),
+    favicon(s),
     link,
     ib(
       s.completed ? t("Mark unread", "恢复未读") : t("Mark read", "标为已读"),
@@ -989,24 +1258,147 @@ function reviewBoards(snapshot) {
     },
   );
 }
+async function setLayout(value) {
+  await serial(async () => {
+    const { prefs: latest } = await local.get("prefs");
+    await local.set({ prefs: { ...latest, layout: value } });
+  });
+  layout = value;
+  dialog.close();
+  clearSelection();
+}
+async function saveMany(rows, close = false) {
+  let ok = true;
+  const urls = new Set(saved.filter((s) => !s.completed).map((s) => s.url));
+  for (const p of rows) {
+    if (urls.has(p.url)) continue;
+    const { synced } = await savePage(p, prefs.sync);
+    if (!synced) ok = false;
+    urls.add(p.url);
+  }
+  if (close && ok) return removePages(rows);
+  toast(
+    ok
+      ? t("Saved for later", "已保存至稍后阅读")
+      : t(
+          "Saved locally. Sync pending, tabs kept open.",
+          "已保存到本地，等待同步，标签保留。",
+        ),
+  );
+  clearSelection();
+  await load();
+}
 function listActions(list) {
-  modal(
-    t("Visible tabs", "当前显示的标签"),
-    el(
-      "div",
-      "menu",
-      btn(t("Save workspace", "保存工作集"), "spaces", () => saveSpace(list)),
+  const apply = (key, v) => {
+    if (key === "order") order = v;
+    else filter = v;
+    dialog.close();
+    clearSelection();
+  };
+  const menu = el(
+    "div",
+    "menu",
+    field(
+      t("Order", "排序"),
+      select(
+        t("Order", "排序"),
+        [
+          ["size", t("Most tabs", "数量优先")],
+          ["recent", t("Recent", "最近使用")],
+          ["name", t("Site A–Z", "域名排序")],
+        ],
+        order,
+        (v) => apply("order", v),
+      ),
+    ),
+    field(
+      t("Filter", "筛选"),
+      select(
+        t("Filter", "筛选"),
+        [
+          ["", t("All tabs", "全部标签")],
+          ["dupes", t("Duplicates", "重复标签")],
+          ["pinned", t("Pinned", "已固定")],
+        ],
+        filter,
+        (v) => apply("filter", v),
+      ),
+    ),
+    btn(
+      layout === "grid"
+        ? t("Recent list", "最近访问列表")
+        : t("Website cards", "网站卡片"),
+      layout === "grid" ? "list" : "grid",
+      () => setLayout(layout === "grid" ? "list" : "grid"),
+    ),
+    btn(t("New mission", "新建任务"), "plus", () => chooseTabs(list)),
+    btn(t("Grouping options", "整理选项"), "ai", () => organizer()),
+    btn(t("Save workspace", "保存工作集"), "spaces", () => saveSpace(list)),
+  );
+  if (extraBoards.length)
+    menu.append(
+      btn(
+        t("Review extra TabFlow pages", "核对多余的 TabFlow 页面"),
+        "tabs",
+        () => reviewBoards(extraBoards),
+      ),
+    );
+  const dupes = copies(list, current).flat();
+  if (dupes.length)
+    menu.append(
+      btn(t("Review duplicates", "核对重复项"), "duplicate", () =>
+        review(dupes, true),
+      ),
+    );
+  if (list.length)
+    menu.append(
       btn(
         t("Review & close all visible", "核对并关闭当前显示的标签"),
         "close",
         () => review(list),
         "danger",
       ),
-    ),
-  );
+    );
+  modal(t("Visible tabs", "当前显示的标签"), menu);
 }
+
 function groupMenu(name, list, g) {
-  const base = records;
+  if (draft) {
+    const base = working();
+    return modal(
+      name,
+      el(
+        "div",
+        "menu",
+        btn(t("Rename", "重命名"), "edit", () =>
+          ask(t("Rename mission", "重命名任务"), name, (n) =>
+            edit(
+              base.map((r) =>
+                r.id === g.id ? { ...r, name: n, locked: true } : r,
+              ),
+              base,
+            ),
+          ),
+        ),
+        btn(t("Move or merge", "移动或合并"), "move", () => moveTo(list)),
+        btn(t("Split manually", "手动拆分"), "plus", () => chooseTabs(list)),
+        btn(
+          t("Dissolve mission · keep tabs", "解散任务并保留标签"),
+          "trash",
+          async () => {
+            await edit(
+              base.filter((r) => r.id !== g.id),
+              base,
+            );
+            dialog.close();
+          },
+          "danger",
+        ),
+      ),
+    );
+  }
+
+  const base = working();
   const opts = el(
     "div",
     "menu",
@@ -1149,7 +1541,7 @@ function chooseTabs(list = tabs) {
   );
 }
 function moveTo(rows) {
-  const base = records;
+  const base = working();
   function perform(id, name) {
     if (
       !rows.every((r) =>
@@ -1200,7 +1592,7 @@ function moveTo(rows) {
     ),
   );
 }
-function review(rows, dedupe = false) {
+function review(rows, dedupe = false, saving = false) {
   const body = el("div", "scroll"),
     picks = new Set();
   const groups = dedupe ? copies(rows, current) : [rows];
@@ -1226,16 +1618,19 @@ function review(rows, dedupe = false) {
             throw Error("changed");
       }
       dialog.close();
-      await removePages(picked);
+      if (saving) await saveMany(picked, true);
+      else await removePages(picked);
     },
     "primary",
   );
   function updateLabel() {
     submit.disabled = picks.size === 0;
-    submit.lastChild.textContent = t(
-      "Close " + picks.size + " selected",
-      "关闭选中的 " + picks.size + " 项",
-    );
+    submit.lastChild.textContent = saving
+      ? t("Save and close ", "保存并关闭 ") + picks.size
+      : t(
+          "Close " + picks.size + " selected",
+          "关闭选中的 " + picks.size + " 项",
+        );
     submit.setAttribute("aria-label", submit.lastChild.textContent);
     submit.title = submit.lastChild.textContent;
   }
@@ -1365,6 +1760,9 @@ function settings() {
 async function organizer(single = null) {
   if (activeJob) return;
   await load();
+  const source = tabs,
+    origin = draft,
+    previous = draft?.next;
   showOrganizer(single, {
     records,
     tabs,
@@ -1375,7 +1773,17 @@ async function organizer(single = null) {
     modal,
     dialog,
     toast,
-    edit,
+    edit: (next, base) => {
+      if (draft !== origin || draft?.next !== previous) throw Error("changed");
+      if (draft) {
+        if (JSON.stringify(draft.base) !== JSON.stringify(base))
+          throw Error("changed");
+        draft.undo = draft.next;
+        draft.next = next;
+        draft.source = source;
+        render();
+      } else preview(next, base, source);
+    },
     settings,
     render,
     job: () => activeJob,
@@ -1390,13 +1798,30 @@ async function start() {
   await migrate();
   if ((await local.get("prefs")).prefs?.sync) await syncLibrary();
   $("finder").prepend(icon("search"));
-  $("search").oninput = (e) => {
-    query = e.target.value.trim().toLowerCase();
-    render();
+  const search = $("search");
+  search.onfocus = () => {
+    if (!searching && !draft) {
+      searching = true;
+      cursor = 0;
+      clearSelection();
+    }
+  };
+  search.oninput = () => {
+    searching = true;
+    cursor = 0;
+    query = search.value.trim().toLowerCase();
+    clearSelection();
   };
   document.addEventListener("keydown", (e) => {
     if (dialog.open || e.isComposing) return;
-    const search = $("search");
+    if (e.key === "Escape") {
+      if (picking) clearSelection();
+      else if (draft) discard();
+      else if (searching) leaveSearch();
+      else navigate("tabs");
+      return;
+    }
+    if (draft) return;
     if (
       (e.key === "/" && e.target !== search) ||
       ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k")
@@ -1405,29 +1830,22 @@ async function start() {
       search.focus();
       search.select();
     }
-    if (e.key === "Escape") {
-      search.value = "";
-      query = "";
-      clearSelection();
-      search.focus();
-    }
-    if (query && ["ArrowDown", "ArrowUp", "Enter"].includes(e.key)) {
-      const rows = [...document.querySelectorAll("#content .jump")];
-      if (!rows.length) return;
-      if (e.key === "Enter") {
-        if (e.target === search) {
-          e.preventDefault();
-          rows[0].click();
-        }
-        return;
-      }
+    if (!searching || picking || e.target !== search) return;
+    const rows = [...$("content").querySelectorAll(".jump")];
+    if (!rows.length) return;
+    if (e.key === "Enter") {
       e.preventDefault();
-      const i = rows.indexOf(document.activeElement);
-      rows[
-        (i + (e.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length
-      ].focus();
+      rows[cursor].click();
+    }
+    if (["ArrowDown", "ArrowUp"].includes(e.key)) {
+      e.preventDefault();
+      cursor =
+        (cursor + (e.key === "ArrowDown" ? 1 : -1) + rows.length) % rows.length;
+      markCursor();
+      rows[cursor].scrollIntoView?.({ block: "nearest" });
     }
   });
+  document.defaultView.addEventListener("resize", render);
   await load();
   for (const event of [
     "onCreated",

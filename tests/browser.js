@@ -58,6 +58,28 @@ try {
   await d.goto(root + "/index.html");
   const click = (name) => d.getByRole("button", { name, exact: true }).click();
   await d.getByText("sample.test", { exact: true }).first().waitFor();
+  await d.locator("#search").focus();
+  await d.locator("#content .recent .jump").first().waitFor();
+  await d.keyboard.press("ArrowDown");
+  await d.keyboard.press("Escape");
+  await d.locator("#content .stack").waitFor();
+  await click("Organize");
+  await click("New mission");
+  await d.locator("dialog input").first().check();
+  await click("Continue");
+  await d
+    .getByRole("dialog")
+    .getByRole("button", { name: "New mission", exact: true })
+    .click();
+  await d.locator("dialog input").fill("Sample project");
+  await click("Save");
+  await d.locator("#tools").getByText("Cancel").click();
+  assert.equal(
+    await d.evaluate(
+      async () => (await chrome.storage.local.get("records")).records,
+    ),
+    undefined,
+  );
   await click("Save for later · Demo one");
   await d.getByText("Saved for later", { exact: true }).waitFor();
   await click("Review");
@@ -79,10 +101,12 @@ try {
     () => document.querySelectorAll("#content .row").length === 3,
   );
   await click("Organize");
-  await click("Use local groups");
+
   await d.getByRole("heading", { name: "Missions", exact: true }).waitFor();
   assert.equal(await d.locator("#content .card").count(), 1);
-  await click("Save set");
+  await click("Apply groups");
+  await click("Actions for sample.test");
+  await click("Save as workspace");
   await d.locator("dialog .primary").click();
   await d.getByRole("heading", { name: "Workspaces", exact: true }).waitFor();
   await click("Open tabs");
@@ -146,9 +170,9 @@ try {
   await click("Settings");
   await d.locator("dialog select").first().selectOption("zh");
   await d.locator("dialog .actions .primary").click();
-  await d.getByRole("heading", { name: "打开的标签" }).waitFor();
+  await d.getByRole("button", { name: "打开的标签", exact: true }).waitFor();
   await d.reload();
-  await d.getByRole("heading", { name: "打开的标签" }).waitFor();
+  await d.getByRole("button", { name: "打开的标签", exact: true }).waitFor();
   assert.deepEqual(external, []);
   assert.deepEqual(errors, []);
   console.log("Packaged Chromium smoke passed");
