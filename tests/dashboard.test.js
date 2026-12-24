@@ -180,3 +180,27 @@ test("a changed URL blocks a stale group preview", async () => {
   await new Promise((resolve) => setTimeout(resolve, 150));
   await click("Cancel", "#tools");
 });
+test("mission chips filter site cards and window counts, without writing suggestions", async () => {
+  const original = structuredClone(chrome.storage.local.data);
+  const p = chrome.storage.local.data.prefs;
+  chrome.storage.local.data.prefs = { ...p, lang: "en" };
+  await click("Open tabs");
+  const chip = $(".folders button");
+  assert.ok(chip);
+  chip.click();
+  const active = $(".folders button.active");
+  assert.ok(active);
+  assert.equal(
+    Number(active.querySelector("small").textContent),
+    document.querySelectorAll("#content .row").length,
+  );
+  const scope = $("#bar select");
+  scope.value = "2";
+  scope.dispatchEvent(new w.Event("change"));
+  assert.equal(
+    Number($(".folders button.active small").textContent),
+    document.querySelectorAll("#content .row").length,
+  );
+  await click("Open tabs");
+  assert.deepEqual(chrome.storage.local.data, original);
+});

@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.0.1
+
+- Bring website cards back to the home page with Chrome's local site icons, inline duplicate review and a compact reading shelf.
+- Show recent tabs on search focus and let users browse matching pages with the keyboard.
+- Filter cards by task, preview local or optional AI suggestions, adjust folders and cancel or apply edits.
+- Keep the existing version 3 storage schema. Add batch saving and the option to review selected tabs for closing.
+
 ## 3.0.0
 
 - Search across windows, saved links and workspaces with keyboard navigation, Chinese and English UI, responsive layouts and dark mode.

@@ -120,7 +120,7 @@ try {
     ),
   );
   await click("Open tabs");
-  for (const width of [1280, 900, 520, 360]) {
+  for (const width of [1280, 900, 756, 680, 520, 360, 320]) {
     await d.setViewportSize({ width, height: 700 });
     assert.ok(
       await d.evaluate(

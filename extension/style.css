@@ -842,6 +842,27 @@ dialog .field > * {
     padding-inline: 5px;
     max-width: 150px;
   }
+  .folders:empty {
+    display: none;
+  }
+  header {
+    margin-bottom: 16px;
+  }
+  #bar {
+    margin-bottom: 12px;
+  }
+  .ops {
+    gap: 0;
+  }
+  .ops button,
+  #bar select {
+    padding-inline: 5px;
+  }
+  #bar select {
+    max-width: 106px;
+  }
+}
+@media (max-width: 735px) {
   .folders {
     order: 4;
     width: 100%;
@@ -849,11 +870,8 @@ dialog .field > * {
   .folders:not(:empty)::before {
     display: none;
   }
-  .folders:empty {
-    display: none;
-  }
 }
-@media (max-width: 760px) {
+@media (max-width: 830px) {
   header {
     flex-wrap: wrap;
     gap: 9px;
@@ -866,8 +884,20 @@ dialog .field > * {
     width: 40px;
   }
   #finder {
-    order: 3;
-    width: 100%;
+    width: clamp(170px, 31vw, 248px);
+  }
+  .greeting {
+    gap: 8px;
+  }
+  #tools {
+    flex-shrink: 0;
+  }
+  .row .jump {
+    font-size: 13px;
+  }
+  .row .icon {
+    min-width: 23px;
+    padding: 3px;
   }
   #tools {
     margin-left: auto;
@@ -887,6 +917,15 @@ dialog .field > * {
   }
   .task-head .art {
     display: none;
+  }
+}
+@media (max-width: 680px) {
+  #finder {
+    order: 3;
+    width: 100%;
+  }
+  .folders button small {
+    display: inline;
   }
 }
 @media (max-width: 520px) {

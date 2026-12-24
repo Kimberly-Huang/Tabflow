@@ -621,6 +621,15 @@ function render() {
     scope === "all" ? tabs : tabs.filter((p) => String(p.windowId) === scope);
   const group = groups.find((g) => g.id === task);
   if (!group && !draft) task = null;
+  const scopedGroups =
+    scope === "all"
+      ? groups
+      : groups
+          .map((g) => ({
+            ...g,
+            tabs: g.tabs.filter((p) => String(p.windowId) === scope),
+          }))
+          .filter((g) => g.tabs.length || g.id === task);
   const subset = group ? scoped.filter((p) => group.tabs.includes(p)) : scoped;
   const visible =
     filter === "dupes"
@@ -643,10 +652,10 @@ function render() {
         day: "numeric",
       }).format(now);
   $("finder").hidden = !!draft;
-  $("search").placeholder = t(
-    "Search tabs or see recent pages",
-    "搜索标签或查看最近访问",
-  );
+  $("search").placeholder =
+    document.documentElement.clientWidth <= 830
+      ? t("Search or view recent", "搜索或查看最近访问")
+      : t("Search tabs or see recent pages", "搜索标签或查看最近访问");
   $("search").setAttribute("aria-label", $("search").placeholder);
   $("finder").querySelector("kbd").hidden = searching;
   const tools = $("tools"),
@@ -740,7 +749,12 @@ function render() {
   if (view === "tabs") {
     if (picking) bar.append(selectionBar(visible));
     else {
-      bar.append(home, folders(groups), el("span", "rule"), toolbar(visible));
+      bar.append(
+        home,
+        folders(scopedGroups),
+        el("span", "rule"),
+        toolbar(visible),
+      );
       if (group)
         notice.append(folderHeader(group, visible, groups.indexOf(group)));
     }
