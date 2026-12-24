@@ -822,18 +822,8 @@ dialog .field > * {
   #toast button:hover {
     background: transparent;
   }
-  .row:not(:hover):not(:focus-within) .row-actions:not(:has(.saved)) {
+  .row:not(:hover):not(:focus-within) .row-actions button:not(.saved) {
     opacity: 0;
-    position: absolute;
-    right: 3px;
-  }
-  .row:not(:hover):not(:focus-within)
-    .row-actions:has(.saved)
-    button:not(.saved) {
-    position: absolute;
-    right: 0;
-    opacity: 0;
-    pointer-events: none;
   }
 }
 @media (max-width: 960px) {
